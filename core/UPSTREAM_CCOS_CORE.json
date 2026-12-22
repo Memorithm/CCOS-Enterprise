@@ -40,9 +40,9 @@
     "src/workspace.rs": "6162b9a136b8a74fd13ab12d9df6da85707d7f6082554f9701a918c0f6fc9ec6"
   },
   "enterprise_overlays": {
-    "Cargo.toml": ["rustix = { version = \"1.1.4\", features = [\"fs\"] }"],
+    "Cargo.toml": ["rustix = { version = \"1.1.6\", features = [\"fs\"] }"],
     "src/lib.rs": ["#[path = \"memory.rs\"]", "pub mod ports;", "mod bounded_file;"],
-    "../Cargo.lock": ["\"rustix\",", "name = \"rustix\"", "version = \"1.1.4\""]
+    "../Cargo.lock": ["\"rustix\",", "name = \"rustix\"", "name = \"rustix\"\nversion = \"1.1.6\""]
   },
   "security_diff": {
     "range": "b0c6c1a51fc16e822eebf16a8891992379d03c9f..99ce3012426717907d150bc1df2ed0c14b3388e1",

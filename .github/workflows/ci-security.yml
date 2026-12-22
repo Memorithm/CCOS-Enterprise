@@ -23,8 +23,14 @@ jobs:
       # path dependency from this checkout; no sibling repository is required.
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo deny (advisories, licenses, sources)
+        # The repository pins Rust 1.89 for product builds. cargo-deny 0.22.3
+        # needs Rust >= 1.95; the audit executable uses the already-installed
+        # stable toolchain without changing any product MSRV or audit checks.
+        env:
+          RUSTUP_TOOLCHAIN: stable
         run: |
-          cargo install cargo-deny --locked
+          rustc --version --verbose
+          cargo install cargo-deny --version 0.22.3 --locked
           cargo deny check advisories licenses sources
       - name: secret detection (gitleaks)
         run: |

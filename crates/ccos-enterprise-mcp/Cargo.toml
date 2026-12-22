@@ -36,7 +36,7 @@ ccos-enterprise-knowledge-store = { path = "../ccos-enterprise-knowledge-store" 
 ccos-enterprise-envelope = { path = "../ccos-enterprise-envelope" }
 ccos-enterprise-provider-adapter.workspace = true
 ccos-core.workspace = true
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -39,17 +39,37 @@ def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def token_count(value, field):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+    return value
+
+
+def validate_limits(k, context_budget, answer_budget):
+    if type(k) is not int or not 1 <= k <= 1000:
+        raise ValueError("k must be an integer in 1..=1000")
+    for value, name in ((context_budget, "context budget"), (answer_budget, "answer budget")):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+
+
 def build_context(ranking, docs, k, context_budget, count_tokens):
-    chosen, used, parts = [], 0, []
+    # Tokenizers are not additive across document boundaries. Count the exact
+    # serialized source block, including separators, but not the prompt frame.
+    validate_limits(k, context_budget, 1)
+    chosen, sources = [], ""
+    used = token_count(count_tokens(sources), "context tokens")
+    if used > context_budget:
+        raise ValueError("empty source context exceeds budget")
     for doc_id in ranking[:k]:
         block = f"[{doc_id}] {docs[doc_id]['text']}"
-        cost = count_tokens(block)
-        if used + cost > context_budget:
+        candidate = "\n".join((sources, block)) if chosen else block
+        cost = token_count(count_tokens(candidate), "context tokens")
+        if cost > context_budget:
             break
         chosen.append(doc_id)
-        used += cost
-        parts.append(block)
-    return chosen, used, "\n".join(parts)
+        sources, used = candidate, cost
+    return chosen, used, sources
 
 
 def bind_citations(raw, docs, context):
@@ -73,11 +93,17 @@ def run_one(row, query, docs, backend, k, context_budget, answer_budget):
     try:
         context, ctx_tokens, sources = build_context(row["ranking"], docs, k, context_budget, backend.count_tokens)
         out = backend.generate(PROMPT.format(sources=sources, question=query["text"]), answer_budget)
-        answer_tokens = int(out["answer_tokens"])
+        # Do not coerce booleans, negative values, floats or strings into a
+        # token receipt. Preserve a valid measured overrun as an error row.
+        answer_tokens = token_count(out["answer_tokens"], "answer tokens")
+        if answer_tokens > answer_budget:
+            raise ValueError("answer token budget exceeded")
         abstained = out["abstained"]
         if type(abstained) is not bool:
             raise ValueError("abstained must be bool")
-        text = "" if abstained else str(out["text"]).strip()
+        if not isinstance(out["text"], str) or not isinstance(out["citations"], list):
+            raise ValueError("answer text and citations must be string and list")
+        text = "" if abstained else out["text"].strip()
         citations = [] if abstained else bind_citations(out["citations"], docs, context)
         if not abstained and not text:
             raise ValueError("empty non-abstention")
@@ -95,6 +121,7 @@ def run_one(row, query, docs, backend, k, context_budget, answer_budget):
 
 
 def run(retrieval, queries, corpus, backend, k, context_budget, answer_budget):
+    validate_limits(k, context_budget, answer_budget)
     qmap = {q["id"]: q for q in queries}
     docs = {d["id"]: d for d in corpus}
     return [run_one(r, qmap[r["query_id"]], docs, backend, k, context_budget, answer_budget) for r in retrieval]

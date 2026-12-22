@@ -40,7 +40,7 @@ ccos-enterprise-auth = { path = "../ccos-enterprise-auth", features = [
     "token-auth",
     "test-identities",
 ] }
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"
 
 [[bench]]
 name = "admission_bench"

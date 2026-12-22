@@ -66,7 +66,54 @@ def check(mode, expect_status):
                           "latency_ms", "context_tokens", "answer_tokens", "embedding_tokens"}
 
 
+def test_exact_serialized_budget():
+    docs = {"a": {"text": "x"}, "b": {"text": "y"}}
+    chosen, used, text = gen.build_context(["a", "b"], docs, 2, 10, len)
+    assert (chosen, used, text) == (["a"], 5, "[a] x")
+    chosen, used, text = gen.build_context(["a", "b"], docs, 2, 11, len)
+    assert (chosen, used, text) == (["a", "b"], 11, "[a] x\n[b] y")
+    # A boundary can also reduce the number of tokens; a sum would underfill.
+    def merging_count(s):
+        return len(s) if "\n" not in s else 8
+    chosen, used, text = gen.build_context(["a", "b"], docs, 2, 8, merging_count)
+    assert chosen == ["a", "b"] and used == merging_count(text) == 8
+
+
+def test_invalid_backend_receipts():
+    retrieval, queries, corpus = inputs()
+    docs, qmap = {d["id"]: d for d in corpus}, {q["id"]: q for q in queries}
+    query = qmap[retrieval[0]["query_id"]]
+    class Receipt(Fake):
+        def __init__(self, value):
+            super().__init__("ok")
+            self.value = value
+        def generate(self, prompt, max_tokens):
+            out = super().generate(prompt, max_tokens)
+            out["answer_tokens"] = self.value
+            return out
+    for bad in (True, False, -1, 1.5, "2", None, 257):
+        row = gen.run_one(retrieval[0], query, docs, Receipt(bad), 10, 3072, 256)
+        assert row["status"] == "error" and row["answer"]["abstained"]
+        assert row["answer_tokens"] == (257 if bad == 257 else 0)
+        validate([row])
+    class BadCounter(Fake):
+        def count_tokens(self, text):
+            return True
+    rows = gen.run(retrieval, queries, corpus, BadCounter("ok"), 10, 3072, 256)
+    assert all(r["status"] == "error" and r["context_tokens"] == 0 for r in rows)
+    validate(rows)
+    for k in (0, -1, True, 1001):
+        try:
+            gen.run(retrieval, queries, corpus, Fake("ok"), k, 3072, 256)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid k accepted")
+
+
 def main():
+    test_exact_serialized_budget()
+    test_invalid_backend_receipts()
     check("ok", "ok")
     check("raise", "error")
     check("bad", "error")

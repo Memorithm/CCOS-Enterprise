@@ -47,6 +47,13 @@ def test_adapter():
     raises(ad.adapt, runs, qids, docs, "bad", 10)
     raises(ad.parse_trec, "q Q0 d 1 x t\n")
     raises(ad.parse_trec, "q Q0 d 1 1 t\nq Q0 d 2 1 t\n")
+    for k in (0, -1, True, 1.5, 1001):
+        raises(ad.adapt, runs, qids, docs, P, k)
+    raises(ad.adapt, runs, qids + [qids[0]], docs, P, 10)
+    raises(ad.parse_beir, '{"q":{"d":1},"q":{"d":2}}')
+    raises(ad.parse_beir, '{"q":{"d":1,"d":2}}')
+    raises(ad.parse_beir, '{"q":{"d":true}}')
+    raises(ad.parse_beir, '{"q":{"d":' + '9' * 400 + '}}')
 
 
 def art(title, ctxs):

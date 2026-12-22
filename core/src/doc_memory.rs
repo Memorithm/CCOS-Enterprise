@@ -208,9 +208,14 @@ impl<E: Encoder> DocumentMemory<E> {
 
     fn dense_rank(&mut self, query: &str, k: usize) -> Vec<Scored> {
         let q = vector::normalized(&self.encoder.encode(query));
+        // A zero embedding has no direction and therefore provides no dense evidence.
+        if q.iter().all(|x| *x == 0.0) {
+            return Vec::new();
+        }
         let mut scored: Vec<Scored> = self
             .vectors
             .iter()
+            .filter(|(_, v)| v.iter().any(|x| *x != 0.0))
             .map(|(id, v)| Scored {
                 id: *id,
                 score: vector::dot(&q, v),
@@ -231,6 +236,14 @@ impl<E: Encoder> DocumentMemory<E> {
             RankMode::Lexical => self.lexical_rank(query, k),
             RankMode::Dense => self.dense_rank(query, k),
             RankMode::Fused { alpha, pool } => {
+                // At the endpoints, neither unused scores nor candidates may influence
+                // the result. In particular, lexical-only cannot pad a short ranking.
+                if alpha == 0.0 {
+                    return self.lexical_rank(query, k);
+                }
+                if alpha == 1.0 {
+                    return self.dense_rank(query, k);
+                }
                 let pool = pool.max(k);
                 let lex = minmax(&self.lexical_rank(query, pool));
                 let den = minmax(&self.dense_rank(query, pool));
@@ -377,6 +390,76 @@ mod tests {
             .rank(q, 1)),
             den
         );
+    }
+
+    struct ZeroAwareEncoder;
+
+    impl Encoder for ZeroAwareEncoder {
+        fn embedding_dim(&self) -> usize {
+            2
+        }
+
+        fn encode(&mut self, text: &str) -> Vec<f32> {
+            match text {
+                "positive" | "vector query" => vec![1.0, 0.0],
+                "negative" => vec![-1.0, 0.0],
+                "orthogonal" => vec![0.0, 1.0],
+                _ => vec![0.0, 0.0],
+            }
+        }
+    }
+
+    fn zero_aware(mode: RankMode) -> DocumentMemory<ZeroAwareEncoder> {
+        let mut m = DocumentMemory::new(
+            ZeroAwareEncoder,
+            DocRankConfig {
+                mode,
+                ..Default::default()
+            },
+        );
+        m.upsert(1, "positive");
+        m.upsert(2, "negative");
+        m.upsert(3, "orthogonal");
+        m.upsert(4, "lexical only");
+        m
+    }
+
+    #[test]
+    fn zero_query_abstains_in_dense_and_does_not_pad_fused() {
+        assert!(zero_aware(RankMode::Dense).rank("unknown", 10).is_empty());
+        let mut fused = zero_aware(RankMode::Fused {
+            alpha: 0.5,
+            pool: 10,
+        });
+        assert!(fused.rank("unknown", 10).is_empty());
+        assert_eq!(ids(&fused.rank("lexical", 10)), vec![4]);
+    }
+
+    #[test]
+    fn zero_document_does_not_outrank_negative_direction() {
+        let mut dense = zero_aware(RankMode::Dense);
+        let ranking = dense.rank("vector query", 10);
+        assert_eq!(ids(&ranking), vec![1, 3, 2]);
+        assert_eq!(
+            ranking.iter().map(|s| s.score).collect::<Vec<_>>(),
+            vec![1.0, 0.0, -1.0]
+        );
+        dense.upsert(1, "now a zero embedding");
+        assert_eq!(ids(&dense.rank("vector query", 10)), vec![3, 2]);
+    }
+
+    #[test]
+    fn fused_endpoints_preserve_full_ranking_and_scores_without_padding() {
+        let queries = ["positive", "lexical", "unknown", "vector query"];
+        for query in queries {
+            for k in [0, 1, 2, 10] {
+                for (alpha, mode) in [(0.0, RankMode::Lexical), (1.0, RankMode::Dense)] {
+                    let expected = zero_aware(mode).rank(query, k);
+                    let actual = zero_aware(RankMode::Fused { alpha, pool: 10 }).rank(query, k);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 
     #[test]

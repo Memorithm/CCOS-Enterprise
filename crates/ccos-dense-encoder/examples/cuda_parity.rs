@@ -29,10 +29,10 @@ fn run(label: &str, dir: &str, oracle: &str) -> Result<bool, String> {
     let mut gpu = BertSentenceEncoder::load_auto_with_backend(p, 0, EncoderBackend::Cuda)
         .map_err(|e| e.to_string())?;
     let t = Instant::now();
-    let c = cpu.encode_batch(&texts);
+    let c = cpu.try_encode_batch(&texts).map_err(|e| e.to_string())?;
     let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    let g = gpu.encode_batch(&texts);
+    let g = gpu.try_encode_batch(&texts).map_err(|e| e.to_string())?;
     let gpu_ms = t.elapsed().as_secs_f64() * 1e3;
     let (mut min_oracle, mut min_cpu) = (f32::INFINITY, f32::INFINITY);
     for (i, item) in items.iter().enumerate() {

@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ccos_core::doc_memory::{DocRankConfig, RankMode};
-use ccos_core::retrieval::Encoder;
+use ccos_core::retrieval::{Encoder, EncodingError};
 use ccos_enterprise_docmemory::GovernedDocumentMemory;
 use ccos_enterprise_ingest::doc_index::{lexical_only_memory, LexicalDocumentMemory};
 use ccos_enterprise_memory::{
@@ -148,12 +148,23 @@ impl Encoder for SharedEncoder {
         self.dim
     }
     fn encode(&mut self, text: &str) -> Vec<f32> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.encode(text)
+        self.try_encode(text).expect("shared encoder failed")
     }
     fn encode_batch(&mut self, texts: &[String]) -> Vec<Vec<f32>> {
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.encode_batch(texts)
+        self.try_encode_batch(texts)
+            .expect("shared encoder batch failed")
+    }
+    fn try_encode(&mut self, text: &str) -> Result<Vec<f32>, EncodingError> {
+        self.inner
+            .lock()
+            .map_err(|_| EncodingError::Poisoned)?
+            .try_encode(text)
+    }
+    fn try_encode_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, EncodingError> {
+        self.inner
+            .lock()
+            .map_err(|_| EncodingError::Poisoned)?
+            .try_encode_batch(texts)
     }
 }
 
@@ -335,6 +346,44 @@ mod tests {
         fn encode(&mut self, _t: &str) -> Vec<f32> {
             vec![1.0, 0.0]
         }
+    }
+
+    struct Fails;
+
+    impl Encoder for Fails {
+        fn embedding_dim(&self) -> usize {
+            2
+        }
+        fn encode(&mut self, _text: &str) -> Vec<f32> {
+            panic!("checked call must not use legacy encode");
+        }
+        fn try_encode(&mut self, _text: &str) -> Result<Vec<f32>, EncodingError> {
+            Err(EncodingError::BackendFailure)
+        }
+    }
+
+    #[test]
+    fn shared_encoder_propagates_backend_errors_and_refuses_poisoned_state() {
+        let mut encoder = SharedEncoder::new(Box::new(Fails));
+        let mut clone = encoder.clone();
+        assert_eq!(
+            encoder.try_encode("one"),
+            Err(EncodingError::BackendFailure)
+        );
+        assert_eq!(
+            clone.try_encode_batch(&["two".into()]),
+            Err(EncodingError::BackendFailure)
+        );
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = encoder.inner.lock().unwrap();
+            panic!("injected test failure");
+        }));
+        assert!(poisoned.is_err());
+        assert_eq!(clone.try_encode("three"), Err(EncodingError::Poisoned));
+        assert_eq!(
+            encoder.try_encode_batch(&["four".into()]),
+            Err(EncodingError::Poisoned)
+        );
     }
 
     #[test]

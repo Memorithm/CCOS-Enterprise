@@ -138,9 +138,9 @@ fn run() -> Result<(), String> {
     let bert = BertSentenceEncoder::load(Path::new(model_dir), DEFAULT_MAX_LEN, DEFAULT_THREADS)
         .map_err(|e| e.to_string())?;
     let mut enc = CachedEncoder::new(bert);
-    enc.encode_batch(&docs);
+    enc.try_encode_batch(&docs).map_err(|e| e.to_string())?;
     let qtexts: Vec<String> = qids.iter().map(|q| queries[*q].clone()).collect();
-    enc.encode_batch(&qtexts);
+    enc.try_encode_batch(&qtexts).map_err(|e| e.to_string())?;
     eprintln!(
         "encoded {} texts (dim={}): {:.1?}",
         enc.cached(),

@@ -75,8 +75,9 @@ fn run() -> Result<(), String> {
     let bert = BertSentenceEncoder::load(Path::new(model), DEFAULT_MAX_LEN, DEFAULT_THREADS)
         .map_err(|e| e.to_string())?;
     let mut enc = CachedEncoder::new(bert);
-    enc.encode_batch(&texts);
-    enc.encode_batch(&queries.iter().map(|q| q.1.clone()).collect::<Vec<_>>());
+    enc.try_encode_batch(&texts).map_err(|e| e.to_string())?;
+    enc.try_encode_batch(&queries.iter().map(|q| q.1.clone()).collect::<Vec<_>>())
+        .map_err(|e| e.to_string())?;
     let mut bm25 = Bm25Index::new(1.2, 0.75);
     let build = |mode| -> Result<DocumentMemory<_>, String> {
         let mut m = DocumentMemory::new(

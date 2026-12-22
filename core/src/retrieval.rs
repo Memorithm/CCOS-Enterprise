@@ -135,6 +135,32 @@ impl std::fmt::Display for RetrievalError {
 
 impl std::error::Error for RetrievalError {}
 
+/// An encoder operation failed. A genuine zero vector is not an encoding error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodingError {
+    BackendFailure,
+    WorkerPanicked,
+    Poisoned,
+    BatchCardinality { expected: usize, actual: usize },
+    InvalidEmbedding,
+}
+
+impl std::fmt::Display for EncodingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BackendFailure => f.write_str("encoder backend failed"),
+            Self::WorkerPanicked => f.write_str("encoder worker failed"),
+            Self::Poisoned => f.write_str("encoder state unavailable after failure"),
+            Self::BatchCardinality { expected, actual } => {
+                write!(f, "encoder returned {actual} vectors for {expected} inputs")
+            }
+            Self::InvalidEmbedding => f.write_str("encoder returned an invalid embedding"),
+        }
+    }
+}
+
+impl std::error::Error for EncodingError {}
+
 /// Anything that turns text into a dense embedding vector. Implement this over your own embedding
 /// source to drive a [`SemanticRetriever`]; CCOS's bridge is [`CcosEncoder`]. `encode` takes `&mut
 /// self` to permit an internal cache; an immutable source simply ignores the mutability.
@@ -148,6 +174,18 @@ pub trait Encoder {
     /// Encode a batch of texts. Defaults to encoding each in turn.
     fn encode_batch(&mut self, texts: &[String]) -> Vec<Vec<f32>> {
         texts.iter().map(|t| self.encode(t)).collect()
+    }
+
+    /// Fallible encoding boundary. Encoders with a real failure mode must override this.
+    /// The default adapts an infallible encoder without changing its numerical output.
+    fn try_encode(&mut self, text: &str) -> Result<Vec<f32>, EncodingError> {
+        Ok(self.encode(text))
+    }
+
+    /// A checked batch is all-or-error, in input order. Encoders with a specialised batch
+    /// implementation can override this to preserve their batching strategy.
+    fn try_encode_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, EncodingError> {
+        texts.iter().map(|text| self.try_encode(text)).collect()
     }
 }
 

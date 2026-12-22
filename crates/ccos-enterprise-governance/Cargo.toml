@@ -11,7 +11,7 @@ ccos-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-ed25519-dalek = { version = "2", optional = true }
+ed25519-dalek = { version = "3.0.0", optional = true }
 
 [features]
 default = []
@@ -19,4 +19,4 @@ default = []
 license-verify = ["ccos-core/license", "dep:ed25519-dalek"]
 
 [dev-dependencies]
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"

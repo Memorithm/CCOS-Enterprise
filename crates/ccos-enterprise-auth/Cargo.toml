@@ -38,7 +38,7 @@ test-identities = []
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-ed25519-dalek = { version = "2", optional = true }
+ed25519-dalek = { version = "3.0.0", optional = true }
 # For `b64url`, whose decoder refuses non-canonical padding — the property that
 # stops one token from having sixteen spellings. Not a layering inversion:
 # governance depends on no Enterprise crate, so there is no cycle, and the
@@ -47,4 +47,4 @@ ed25519-dalek = { version = "2", optional = true }
 ccos-enterprise-governance = { path = "../ccos-enterprise-governance", optional = true }
 
 [dev-dependencies]
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"

@@ -22,7 +22,7 @@ rand = "0.8"
 sha2 = "0.10"
 
 [dev-dependencies]
-ed25519-dalek = "2"
+ed25519-dalek = "3.0.0"
 
 [[bin]]
 name = "ccos-license-server"

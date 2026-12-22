@@ -20,7 +20,7 @@
 use crate::agent_session::AgentSession;
 use crate::external_memory::{ExternalMemory, Recall, RecallWindow};
 use crate::memory::{MemoryGraph, NodeId};
-use chrono::Utc;
+use jiff::Timestamp;
 
 /// What a [`Debugger::command`] decides the REPL should do next.
 pub enum Outcome {
@@ -561,6 +561,24 @@ pub fn demo_session() -> AgentSession {
     s
 }
 
+// Keep the historical RFC 3339 UTC offset and AutoSi fractional precision.
+fn export_timestamp(timestamp: Timestamp) -> String {
+    let nanos = timestamp.subsec_nanosecond();
+    let precision = if nanos == 0 {
+        0
+    } else if nanos % 1_000_000 == 0 {
+        3
+    } else if nanos % 1_000 == 0 {
+        6
+    } else {
+        9
+    };
+    format!(
+        "{:.precision$}",
+        timestamp.display_with_offset(jiff::tz::Offset::UTC)
+    )
+}
+
 /// A one-shot, analytics-ready JSON snapshot of a session's **field record**:
 /// stats, hash-chain integrity, the cognitive timeline, and the current working
 /// set. The non-interactive counterpart to the REPL — run it on a cron or after a
@@ -571,7 +589,7 @@ pub fn export(session: &AgentSession, workspace: &str, budget: usize) -> serde_j
     serde_json::json!({
         "ccos_version": env!("CARGO_PKG_VERSION"),
         "workspace": workspace,
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": export_timestamp(Timestamp::now()),
         "timeline_len": session.len(),
         "compaction_floor": session.floor(),
         "stats": session.memory().stats(),
@@ -616,6 +634,26 @@ pub fn serve(session: AgentSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_timestamp_preserves_rfc3339_precision() {
+        for (raw, expected) in [
+            ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00+00:00"),
+            ("2024-02-29T23:59:59.12Z", "2024-02-29T23:59:59.120+00:00"),
+            (
+                "2024-02-29T23:59:59.12345Z",
+                "2024-02-29T23:59:59.123450+00:00",
+            ),
+            (
+                "2024-02-29T23:59:59.12345678Z",
+                "2024-02-29T23:59:59.123456780+00:00",
+            ),
+            ("1969-12-31T23:59:59.9Z", "1969-12-31T23:59:59.900+00:00"),
+        ] {
+            let timestamp: Timestamp = raw.parse().unwrap();
+            assert_eq!(export_timestamp(timestamp), expected);
+        }
+    }
 
     fn out(o: Outcome) -> String {
         match o {

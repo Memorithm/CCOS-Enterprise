@@ -592,6 +592,11 @@ impl RetentionEngine {
                 max: MAX_INPUT_ITEMS,
             });
         }
+        // The input ceiling applies to raw rows; duplicate rows do not buy a
+        // larger intake budget. Count and schedule each stable tenant/item ID
+        // once. Conflicting metadata is ambiguous, including sealed status:
+        // reject the entire batch before producing any enforcement records.
+        let mut unique: BTreeMap<&str, &RetainedItem> = BTreeMap::new();
         for item in items {
             item.validate()?;
             if item.tenant != tenant.as_str() {
@@ -599,10 +604,17 @@ impl RetentionEngine {
                     tenant: item.tenant.clone(),
                 });
             }
+            if let Some(previous) = unique.insert(item.item_id.as_str(), item) {
+                if previous != item {
+                    return Err(RetentionError::InvalidItem {
+                        item_id: item.item_id.clone(),
+                    });
+                }
+            }
         }
-
-        let mut eligible: Vec<&RetainedItem> = items
-            .iter()
+        let distinct = unique.len();
+        let mut eligible: Vec<&RetainedItem> = unique
+            .into_values()
             .filter(|item| {
                 policy
                     .class(item.class)
@@ -618,8 +630,8 @@ impl RetentionEngine {
 
         let processed = eligible.len().min(batch_limit);
         let mut outcome = RunOutcome {
-            examined: items.len(),
-            retained: items.len().saturating_sub(eligible.len()),
+            examined: distinct,
+            retained: distinct.saturating_sub(eligible.len()),
             deferred: eligible.len().saturating_sub(processed),
             ..RunOutcome::default()
         };
@@ -687,6 +699,68 @@ mod tests {
 
     fn approve_all(_: &str, _: &str, _: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    #[test]
+    fn duplicates_do_not_consume_action_slots_or_inflate_counts() {
+        let p = policy_for("acme", RetentionClass::EphemeralContext, Some(10), false);
+        let first = item("first", RetentionClass::EphemeralContext, 0);
+        let second = item("second", RetentionClass::EphemeralContext, 1);
+        let current = item("current", RetentionClass::EphemeralContext, 99);
+        let baseline = RetentionEngine::run_once(
+            &tenant("acme"),
+            &p,
+            &[first.clone(), second.clone(), current.clone()],
+            100,
+            2,
+        )
+        .unwrap();
+        let repeated = RetentionEngine::run_once(
+            &tenant("acme"),
+            &p,
+            &[second, first.clone(), current.clone(), first, current],
+            100,
+            2,
+        )
+        .unwrap();
+        assert_eq!(baseline, repeated);
+        assert_eq!(repeated.0.examined, 3);
+        assert_eq!(repeated.0.reported, 2);
+        assert_eq!(repeated.0.retained, 1);
+        assert_eq!(repeated.0.deferred, 0);
+    }
+
+    #[test]
+    fn conflicting_duplicate_metadata_is_refused_before_enforcement() {
+        let p = policy_for("acme", RetentionClass::EphemeralContext, Some(10), true);
+        let first = item("first", RetentionClass::EphemeralContext, 0);
+        let mut conflicting = first.clone();
+        conflicting.sealed = true;
+        for rows in [
+            [first.clone(), conflicting.clone()],
+            [conflicting, first.clone()],
+        ] {
+            assert!(
+                matches!(RetentionEngine::run_once(&tenant("acme"), &p, &rows, 100, 1),
+                Err(RetentionError::InvalidItem { item_id }) if item_id == "first")
+            );
+        }
+        let mut conflicting = first.clone();
+        conflicting.created_at = 99;
+        assert!(
+            RetentionEngine::run_once(&tenant("acme"), &p, &[first, conflicting], 100, 1).is_err()
+        );
+    }
+
+    #[test]
+    fn duplicate_rows_do_not_bypass_the_raw_input_limit() {
+        let p = policy_for("acme", RetentionClass::EphemeralContext, Some(10), false);
+        let row = item("first", RetentionClass::EphemeralContext, 0);
+        let oversized = vec![row; MAX_INPUT_ITEMS + 1];
+        assert!(matches!(
+            RetentionEngine::run_once(&tenant("acme"), &p, &oversized, 100, 1),
+            Err(RetentionError::LimitOutOfRange { .. })
+        ));
     }
 
     #[test]

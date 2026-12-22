@@ -75,12 +75,16 @@ fn ids(v: Vec<Scored>) -> Vec<u64> {
     v.into_iter().map(|s| s.id).collect()
 }
 
-fn build<E: Encoder>(enc: E, docs: &[String], cfg: DocRankConfig) -> DocumentMemory<E> {
+fn build<E: Encoder>(
+    enc: E,
+    docs: &[String],
+    cfg: DocRankConfig,
+) -> Result<DocumentMemory<E>, String> {
     let mut m = DocumentMemory::new(enc, cfg);
     for (i, d) in docs.iter().enumerate() {
-        m.upsert(i as u64, d);
+        m.upsert(i as u64, d).map_err(|e| e.to_string())?;
     }
-    m
+    Ok(m)
 }
 
 fn cfg(mode: RankMode, prf: Option<PrfConfig>) -> DocRankConfig {
@@ -157,11 +161,12 @@ fn run() -> Result<(), String> {
             ));
         }
         for (name, c) in configs {
-            let mut m = build(enc.clone(), &docs, c);
-            let s: f64 = qids
-                .iter()
-                .map(|q| metrics::ndcg_at_k(&ids(m.rank(&queries[*q], DEPTH)), &qrels[*q], 10))
-                .sum();
+            let mut m = build(enc.clone(), &docs, c)?;
+            let mut s = 0.0;
+            for q in &qids {
+                let ranked = m.rank(&queries[*q], DEPTH).map_err(|e| e.to_string())?;
+                s += metrics::ndcg_at_k(&ids(ranked), &qrels[*q], 10);
+            }
             println!("{name}\t{:.4}", s / qids.len() as f64);
         }
         return Ok(());
@@ -176,11 +181,11 @@ fn run() -> Result<(), String> {
         alpha: FROZEN_ALPHA,
         pool: POOL,
     };
-    let mut dm_lex = build(enc.clone(), &docs, cfg(RankMode::Lexical, None));
-    let mut dm_dense = build(enc.clone(), &docs, cfg(RankMode::Dense, None));
-    let mut dm_prf = build(enc.clone(), &docs, cfg(RankMode::Lexical, Some(FROZEN_PRF)));
-    let mut dm_fused = build(enc.clone(), &docs, cfg(fused, None));
-    let mut dm_prf_fused = build(enc.clone(), &docs, cfg(fused, Some(FROZEN_PRF)));
+    let mut dm_lex = build(enc.clone(), &docs, cfg(RankMode::Lexical, None))?;
+    let mut dm_dense = build(enc.clone(), &docs, cfg(RankMode::Dense, None))?;
+    let mut dm_prf = build(enc.clone(), &docs, cfg(RankMode::Lexical, Some(FROZEN_PRF)))?;
+    let mut dm_fused = build(enc.clone(), &docs, cfg(fused, None))?;
+    let mut dm_prf_fused = build(enc.clone(), &docs, cfg(fused, Some(FROZEN_PRF)))?;
     eprintln!("indexes: {:.1?}", t.elapsed());
 
     let names = [
@@ -201,15 +206,15 @@ fn run() -> Result<(), String> {
         let gains: &HashMap<u64, _> = &qrels[*qid];
         let relevant: HashSet<u64> = gains.keys().copied().collect();
         let rb = ids(bm25.search(q, DEPTH));
-        let rd = ids(dm_dense.rank(q, DEPTH));
+        let rd = ids(dm_dense.rank(q, DEPTH).map_err(|e| e.to_string())?);
         let ranks = [
             rb.clone(),
-            ids(dm_lex.rank(q, DEPTH)),
+            ids(dm_lex.rank(q, DEPTH).map_err(|e| e.to_string())?),
             rd.clone(),
             ids(reciprocal_rank_fusion(&[rb, rd], 60.0, DEPTH)),
-            ids(dm_prf.rank(q, DEPTH)),
-            ids(dm_fused.rank(q, DEPTH)),
-            ids(dm_prf_fused.rank(q, DEPTH)),
+            ids(dm_prf.rank(q, DEPTH).map_err(|e| e.to_string())?),
+            ids(dm_fused.rank(q, DEPTH).map_err(|e| e.to_string())?),
+            ids(dm_prf_fused.rank(q, DEPTH).map_err(|e| e.to_string())?),
         ];
         let mut row = qid.to_string();
         for (k, rank) in ranks.iter().enumerate() {

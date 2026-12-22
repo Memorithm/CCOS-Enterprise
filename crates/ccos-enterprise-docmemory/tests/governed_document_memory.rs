@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use ccos_core::conformal::ConformalGuard;
-use ccos_core::doc_memory::{DocRankConfig, DocumentMemory, RankMode};
+use ccos_core::doc_memory::{DocRankConfig, DocumentMemory, DocumentRankError, RankMode};
 use ccos_core::retrieval::Encoder;
 use ccos_enterprise_docmemory::*;
 use ccos_enterprise_memory::{
@@ -89,13 +89,13 @@ fn single_space_ranking_has_parity_with_core_document_memory() {
     ] {
         let mut direct = DocumentMemory::new(HashEnc, cfg);
         for (i, d) in DOCS.iter().enumerate() {
-            direct.upsert(i as u64, d);
+            direct.upsert(i as u64, d).unwrap();
         }
         let mut gov = mk(cfg);
         load(&mut gov, "acme", &MemorySpace::Tenant);
         let lo = MemoryLoadout::tenant_only();
         for q in ["vitamin fracture", "cholesterol", "immune microbiome cold"] {
-            let want = direct.rank(q, 3);
+            let want = direct.rank(q, 3).unwrap();
             let got = gov
                 .recall_documents(TenantScope::new(
                     t("acme"),
@@ -285,4 +285,72 @@ fn recall_output_passes_through_admit_governed_recall() {
     )
     .unwrap();
     assert_eq!(admitted.len(), n);
+}
+
+struct InvalidEnc;
+
+impl Encoder for InvalidEnc {
+    fn embedding_dim(&self) -> usize {
+        2
+    }
+
+    fn encode(&mut self, text: &str) -> Vec<f32> {
+        match text {
+            "invalid short" => vec![1.0],
+            "invalid nan" => vec![f32::NAN, 1.0],
+            _ => vec![1.0, 0.0],
+        }
+    }
+}
+
+#[test]
+fn invalid_embedding_does_not_change_governed_identity_or_payload() {
+    let mut gov = GovernedDocumentMemory::new(|| InvalidEnc, fused());
+    let space = MemorySpace::Tenant;
+    let lo = MemoryLoadout::tenant_only();
+    let write = |gov: &mut GovernedDocumentMemory<InvalidEnc, _>, asset: usize, text: &str| {
+        gov.insert_document(TenantScope::new(
+            t("acme"),
+            GovernedDocumentWrite {
+                asset_id: &id(asset),
+                space: &space,
+                text,
+            },
+        ))
+    };
+    let recall = |gov: &mut GovernedDocumentMemory<InvalidEnc, _>, text: &str| {
+        gov.recall_documents(TenantScope::new(
+            t("acme"),
+            DocumentRecallQuery {
+                text,
+                k: 3,
+                loadout: &lo,
+            },
+        ))
+    };
+    let mismatch = DocumentMemoryError::Ranking(DocumentRankError::DimensionMismatch {
+        expected: 2,
+        actual: 1,
+    });
+    let nonfinite = DocumentMemoryError::Ranking(DocumentRankError::NonFiniteEmbedding);
+    assert_eq!(write(&mut gov, 1, "invalid short"), Err(mismatch.clone()));
+    assert_eq!(gov.len(&t("acme"), &space), 0);
+    assert!(!gov.delete_document(&t("acme"), &space, &id(1)));
+    write(&mut gov, 1, "original evidence").unwrap();
+    let baseline = recall(&mut gov, "original").unwrap();
+    assert_eq!(baseline.len(), 1);
+    assert_eq!(baseline[0].payload, b"original evidence");
+    assert_eq!(write(&mut gov, 1, "invalid short"), Err(mismatch.clone()));
+    assert_eq!(write(&mut gov, 2, "invalid nan"), Err(nonfinite.clone()));
+    assert_eq!(recall(&mut gov, "invalid short").unwrap_err(), mismatch);
+    assert_eq!(recall(&mut gov, "invalid nan").unwrap_err(), nonfinite);
+    let after = recall(&mut gov, "original").unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].asset_id, baseline[0].asset_id);
+    assert_eq!(after[0].payload, baseline[0].payload);
+    assert_eq!(after[0].similarity, baseline[0].similarity);
+    assert_eq!(gov.len(&t("acme"), &space), 1);
+    assert!(!gov.delete_document(&t("acme"), &space, &id(2)));
+    write(&mut gov, 2, "valid second evidence").unwrap();
+    assert_eq!(gov.len(&t("acme"), &space), 2);
 }

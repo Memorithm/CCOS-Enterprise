@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ccos_core::conformal::ConformalGuard;
-use ccos_core::doc_memory::{DocRankConfig, DocumentMemory};
+use ccos_core::doc_memory::{DocRankConfig, DocumentMemory, DocumentRankError};
 use ccos_core::retrieval::Encoder;
 use ccos_enterprise_memory::{
     GovernedMemoryObservation, MemoryAssetId, MemoryError, MemoryLoadout, MemorySpace,
@@ -86,6 +86,7 @@ impl<S: IngestScorer> IngestGuard<S> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocumentMemoryError {
     Memory(MemoryError),
+    Ranking(DocumentRankError),
     EmptyDocument,
     EmptyQuery,
     UncalibratedGuard,
@@ -100,6 +101,7 @@ impl fmt::Display for DocumentMemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Memory(e) => write!(f, "{e}"),
+            Self::Ranking(e) => write!(f, "document ranking: {e}"),
             Self::EmptyDocument => write!(f, "document text must not be blank"),
             Self::EmptyQuery => write!(f, "query text must not be blank"),
             Self::UncalibratedGuard => {
@@ -123,6 +125,12 @@ impl From<MemoryError> for DocumentMemoryError {
     }
 }
 
+impl From<DocumentRankError> for DocumentMemoryError {
+    fn from(error: DocumentRankError) -> Self {
+        Self::Ranking(error)
+    }
+}
+
 struct Partition<E: Encoder> {
     memory: DocumentMemory<E>,
     by_asset: BTreeMap<MemoryAssetId, u64>,
@@ -130,6 +138,37 @@ struct Partition<E: Encoder> {
     // Payload copy kept in the adapter so Core `DocumentMemory` stays unchanged.
     texts: BTreeMap<u64, String>,
     next: u64,
+}
+
+impl<E: Encoder> Partition<E> {
+    fn new(encoder: E, config: DocRankConfig) -> Self {
+        Self {
+            memory: DocumentMemory::new(encoder, config),
+            by_asset: BTreeMap::new(),
+            by_slot: BTreeMap::new(),
+            texts: BTreeMap::new(),
+            next: 0,
+        }
+    }
+
+    fn upsert(&mut self, write: GovernedDocumentWrite<'_>) -> Result<(), DocumentMemoryError> {
+        if let Some(&slot) = self.by_asset.get(write.asset_id) {
+            self.memory.upsert(slot, write.text)?;
+            self.texts.insert(slot, write.text.to_string());
+        } else {
+            let slot = self.next;
+            let next = slot.checked_add(1).ok_or(DocumentMemoryError::Memory(
+                MemoryError::InvalidConfiguration("document slot overflow"),
+            ))?;
+            // No identity, payload, or slot changes until the embedding was admitted.
+            self.memory.upsert(slot, write.text)?;
+            self.by_asset.insert(write.asset_id.clone(), slot);
+            self.by_slot.insert(slot, write.asset_id.clone());
+            self.texts.insert(slot, write.text.to_string());
+            self.next = next;
+        }
+        Ok(())
+    }
 }
 
 /// Tenant/space-partitioned `DocumentMemory`. `make_encoder` builds the (identical) encoder for
@@ -182,27 +221,15 @@ impl<E: Encoder, F: Fn() -> E, S: IngestScorer> GovernedDocumentMemory<E, F, S> 
             }
         }
         let key = (scoped.tenant, w.space.clone());
-        let (make, config) = (&self.make_encoder, self.config);
-        let p = self.partitions.entry(key).or_insert_with(|| Partition {
-            memory: DocumentMemory::new(make(), config),
-            by_asset: BTreeMap::new(),
-            by_slot: BTreeMap::new(),
-            texts: BTreeMap::new(),
-            next: 0,
-        });
-        let slot = match p.by_asset.get(w.asset_id) {
-            Some(s) => *s,
-            None => {
-                let s = p.next;
-                p.next += 1;
-                p.by_asset.insert(w.asset_id.clone(), s);
-                p.by_slot.insert(s, w.asset_id.clone());
-                s
+        match self.partitions.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().upsert(w),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let mut partition = Partition::new((self.make_encoder)(), self.config);
+                partition.upsert(w)?;
+                entry.insert(partition);
+                Ok(())
             }
-        };
-        p.memory.upsert(slot, w.text);
-        p.texts.insert(slot, w.text.to_string());
-        Ok(())
+        }
     }
 
     /// Remove a document; returns whether it was present.
@@ -254,7 +281,7 @@ impl<E: Encoder, F: Fn() -> E, S: IngestScorer> GovernedDocumentMemory<E, F, S> 
             else {
                 continue;
             };
-            for s in p.memory.rank(q.text, q.k) {
+            for s in p.memory.rank(q.text, q.k)? {
                 let asset_id = p
                     .by_slot
                     .get(&s.id)

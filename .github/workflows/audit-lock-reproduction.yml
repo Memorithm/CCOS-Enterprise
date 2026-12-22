@@ -1,0 +1,32 @@
+name: Audit lock reproduction (temporary)
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lock-refresh:
+    # This diagnostic is only for the current review branch. It never writes
+    # to GitHub, runs project code, or replaces the required security job.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/audit-rag-budget-receipts-dec22'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0
+      CARGO_NET_RETRY: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Resolve only the three patched registry dependencies
+        run: |
+          set -euo pipefail
+          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = '17cf37179a54cbe583d194b20fbafec77a08193e6e41c16e9ea9623124b8aa3b'
+          cargo update -p rustix@1.1.4 --precise 1.1.6
+          cargo update -p url@2.5.8 --precise 2.5.9
+          cargo update -p serde_json@1.0.151 --precise 1.0.157
+          cargo metadata --locked --format-version 1 > /dev/null
+          git diff --check -- Cargo.lock
+          echo 'LOCK_DIFF_BEGIN'
+          git diff --no-color -- Cargo.lock
+          echo 'LOCK_DIFF_END'
+          sha256sum Cargo.lock

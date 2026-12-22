@@ -76,9 +76,68 @@ impl Default for DocRankConfig {
     }
 }
 
+/// A document encoder returned an invalid embedding or scoring configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentRankError {
+    EmptyDimension,
+    DimensionMismatch { expected: usize, actual: usize },
+    NonFiniteEmbedding,
+    InvalidFusionWeight,
+}
+
+impl std::fmt::Display for DocumentRankError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyDimension => f.write_str("dense embedding dimension must be positive"),
+            Self::DimensionMismatch { expected, actual } => {
+                write!(f, "embedding dimension {actual} does not match {expected}")
+            }
+            Self::NonFiniteEmbedding => f.write_str("embedding contains a non-finite value"),
+            Self::InvalidFusionWeight => f.write_str("fusion weight must be finite and in [0, 1]"),
+        }
+    }
+}
+
+impl std::error::Error for DocumentRankError {}
+
+fn checked_embedding<E: Encoder>(
+    encoder: &mut E,
+    dimension: usize,
+    text: &str,
+) -> Result<Vec<f32>, DocumentRankError> {
+    if dimension == 0 {
+        return Err(DocumentRankError::EmptyDimension);
+    }
+    let raw = encoder.encode(text);
+    if raw.len() != dimension {
+        return Err(DocumentRankError::DimensionMismatch {
+            expected: dimension,
+            actual: raw.len(),
+        });
+    }
+    if raw.iter().any(|value| !value.is_finite()) {
+        return Err(DocumentRankError::NonFiniteEmbedding);
+    }
+    let magnitude = vector::norm(&raw);
+    if magnitude.is_finite() && magnitude > 0.0 {
+        // Preserve the established f32 rounding on normal-sized embeddings.
+        let inverse = 1.0 / magnitude;
+        return Ok(raw.into_iter().map(|value| value * inverse).collect());
+    }
+    let scale = raw.iter().map(|value| value.abs()).fold(0.0, f32::max);
+    if scale == 0.0 {
+        return Ok(raw);
+    }
+    // A finite nonzero vector can underflow or overflow its squared norm.
+    // Scale first in those exceptional cases; the result retains direction.
+    let scaled: Vec<f32> = raw.iter().map(|value| value / scale).collect();
+    Ok(vector::normalized(&scaled))
+}
+
 /// A flat, deterministic document store that ranks its documents for a query.
 pub struct DocumentMemory<E: Encoder> {
     encoder: E,
+    dimension: usize,
     config: DocRankConfig,
     docs: BTreeMap<u64, String>,
     vectors: BTreeMap<u64, Vec<f32>>,
@@ -88,8 +147,10 @@ pub struct DocumentMemory<E: Encoder> {
 impl<E: Encoder> DocumentMemory<E> {
     /// An empty memory using `encoder` for its dense side.
     pub fn new(encoder: E, config: DocRankConfig) -> Self {
+        let dimension = encoder.embedding_dim();
         Self {
             encoder,
+            dimension,
             config,
             docs: BTreeMap::new(),
             vectors: BTreeMap::new(),
@@ -117,12 +178,25 @@ impl<E: Encoder> DocumentMemory<E> {
         self.docs.is_empty()
     }
 
-    /// Insert or replace document `id`.
-    pub fn upsert(&mut self, id: u64, text: &str) {
-        let v = vector::normalized(&self.encoder.encode(text));
-        self.vectors.insert(id, v);
+    /// Insert or replace document `id`. Invalid dense embeddings leave the index unchanged.
+    pub fn upsert(&mut self, id: u64, text: &str) -> Result<(), DocumentRankError> {
+        let dense = match self.config.mode {
+            RankMode::Lexical => false,
+            RankMode::Dense => true,
+            RankMode::Fused { alpha, .. } => {
+                if !(0.0..=1.0).contains(&alpha) {
+                    return Err(DocumentRankError::InvalidFusionWeight);
+                }
+                alpha > 0.0
+            }
+        };
+        if dense {
+            let v = checked_embedding(&mut self.encoder, self.dimension, text)?;
+            self.vectors.insert(id, v);
+        }
         self.docs.insert(id, text.to_string());
         self.lexical = None;
+        Ok(())
     }
 
     /// Remove document `id`; returns whether it was present.
@@ -206,11 +280,11 @@ impl<E: Encoder> DocumentMemory<E> {
         self.lexical_index().search_weighted(&terms, k)
     }
 
-    fn dense_rank(&mut self, query: &str, k: usize) -> Vec<Scored> {
-        let q = vector::normalized(&self.encoder.encode(query));
+    fn dense_rank(&mut self, query: &str, k: usize) -> Result<Vec<Scored>, DocumentRankError> {
+        let q = checked_embedding(&mut self.encoder, self.dimension, query)?;
         // A zero embedding has no direction and therefore provides no dense evidence.
         if q.iter().all(|x| *x == 0.0) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut scored: Vec<Scored> = self
             .vectors
@@ -223,30 +297,33 @@ impl<E: Encoder> DocumentMemory<E> {
             .collect();
         sort_scored(&mut scored);
         scored.truncate(k);
-        scored
+        Ok(scored)
     }
 
     /// The top-`k` live documents for `query` under the configured [`RankMode`], score-descending
     /// with an ascending-id tie-break. A flat ranking: no causal expansion, no token budget.
-    pub fn rank(&mut self, query: &str, k: usize) -> Vec<Scored> {
+    pub fn rank(&mut self, query: &str, k: usize) -> Result<Vec<Scored>, DocumentRankError> {
         if k == 0 || self.docs.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         match self.config.mode {
-            RankMode::Lexical => self.lexical_rank(query, k),
+            RankMode::Lexical => Ok(self.lexical_rank(query, k)),
             RankMode::Dense => self.dense_rank(query, k),
             RankMode::Fused { alpha, pool } => {
                 // At the endpoints, neither unused scores nor candidates may influence
                 // the result. In particular, lexical-only cannot pad a short ranking.
+                if !(0.0..=1.0).contains(&alpha) {
+                    return Err(DocumentRankError::InvalidFusionWeight);
+                }
                 if alpha == 0.0 {
-                    return self.lexical_rank(query, k);
+                    return Ok(self.lexical_rank(query, k));
                 }
                 if alpha == 1.0 {
                     return self.dense_rank(query, k);
                 }
                 let pool = pool.max(k);
                 let lex = minmax(&self.lexical_rank(query, pool));
-                let den = minmax(&self.dense_rank(query, pool));
+                let den = minmax(&self.dense_rank(query, pool)?);
                 let ids: BTreeSet<u64> = lex.keys().chain(den.keys()).copied().collect();
                 let mut fused: Vec<Scored> = ids
                     .into_iter()
@@ -258,7 +335,7 @@ impl<E: Encoder> DocumentMemory<E> {
                     .collect();
                 sort_scored(&mut fused);
                 fused.truncate(k);
-                fused
+                Ok(fused)
             }
         }
     }
@@ -322,7 +399,7 @@ mod tests {
             },
         );
         for (i, d) in c.iter().enumerate() {
-            m.upsert(i as u64, d);
+            m.upsert(i as u64, d).unwrap();
         }
         m
     }
@@ -334,10 +411,10 @@ mod tests {
     #[test]
     fn ranks_every_matching_document_not_one_region() {
         let mut m = mem(RankMode::Lexical, None);
-        let r = ids(&m.rank("timeout", 10));
+        let r = ids(&m.rank("timeout", 10).unwrap());
         assert_eq!(r.len(), 2);
         assert!(r.contains(&0) && r.contains(&2));
-        assert_eq!(ids(&m.rank("pasta sauce", 1)), vec![1]);
+        assert_eq!(ids(&m.rank("pasta sauce", 1).unwrap()), vec![1]);
     }
 
     #[test]
@@ -348,7 +425,10 @@ mod tests {
             b.add(i as u64, d);
         }
         let mut m = mem(RankMode::Lexical, None);
-        assert_eq!(m.rank("tomato timeout", 10), b.search("tomato timeout", 10));
+        assert_eq!(
+            m.rank("tomato timeout", 10).unwrap(),
+            b.search("tomato timeout", 10)
+        );
     }
 
     #[test]
@@ -360,7 +440,7 @@ mod tests {
         }
         let mut m = mem(RankMode::Dense, None);
         assert_eq!(
-            ids(&m.rank("basil tomato", 4)),
+            ids(&m.rank("basil tomato", 4).unwrap()),
             ids(&base.retrieve("basil tomato", 4))
         );
     }
@@ -368,7 +448,7 @@ mod tests {
     #[test]
     fn fused_endpoints_reduce_to_each_side() {
         let q = "timeout reconnect";
-        let lex = ids(&mem(RankMode::Lexical, None).rank(q, 4));
+        let lex = ids(&mem(RankMode::Lexical, None).rank(q, 4).unwrap());
         let f0 = ids(&mem(
             RankMode::Fused {
                 alpha: 0.0,
@@ -376,9 +456,10 @@ mod tests {
             },
             None,
         )
-        .rank(q, 2));
+        .rank(q, 2)
+        .unwrap());
         assert_eq!(f0, lex[..2].to_vec());
-        let den = ids(&mem(RankMode::Dense, None).rank(q, 1));
+        let den = ids(&mem(RankMode::Dense, None).rank(q, 1).unwrap());
         assert_eq!(
             ids(&mem(
                 RankMode::Fused {
@@ -387,7 +468,8 @@ mod tests {
                 },
                 None
             )
-            .rank(q, 1)),
+            .rank(q, 1)
+            .unwrap()),
             den
         );
     }
@@ -417,35 +499,38 @@ mod tests {
                 ..Default::default()
             },
         );
-        m.upsert(1, "positive");
-        m.upsert(2, "negative");
-        m.upsert(3, "orthogonal");
-        m.upsert(4, "lexical only");
+        m.upsert(1, "positive").unwrap();
+        m.upsert(2, "negative").unwrap();
+        m.upsert(3, "orthogonal").unwrap();
+        m.upsert(4, "lexical only").unwrap();
         m
     }
 
     #[test]
     fn zero_query_abstains_in_dense_and_does_not_pad_fused() {
-        assert!(zero_aware(RankMode::Dense).rank("unknown", 10).is_empty());
+        assert!(zero_aware(RankMode::Dense)
+            .rank("unknown", 10)
+            .unwrap()
+            .is_empty());
         let mut fused = zero_aware(RankMode::Fused {
             alpha: 0.5,
             pool: 10,
         });
-        assert!(fused.rank("unknown", 10).is_empty());
-        assert_eq!(ids(&fused.rank("lexical", 10)), vec![4]);
+        assert!(fused.rank("unknown", 10).unwrap().is_empty());
+        assert_eq!(ids(&fused.rank("lexical", 10).unwrap()), vec![4]);
     }
 
     #[test]
     fn zero_document_does_not_outrank_negative_direction() {
         let mut dense = zero_aware(RankMode::Dense);
-        let ranking = dense.rank("vector query", 10);
+        let ranking = dense.rank("vector query", 10).unwrap();
         assert_eq!(ids(&ranking), vec![1, 3, 2]);
         assert_eq!(
             ranking.iter().map(|s| s.score).collect::<Vec<_>>(),
             vec![1.0, 0.0, -1.0]
         );
-        dense.upsert(1, "now a zero embedding");
-        assert_eq!(ids(&dense.rank("vector query", 10)), vec![3, 2]);
+        dense.upsert(1, "now a zero embedding").unwrap();
+        assert_eq!(ids(&dense.rank("vector query", 10).unwrap()), vec![3, 2]);
     }
 
     #[test]
@@ -454,12 +539,128 @@ mod tests {
         for query in queries {
             for k in [0, 1, 2, 10] {
                 for (alpha, mode) in [(0.0, RankMode::Lexical), (1.0, RankMode::Dense)] {
-                    let expected = zero_aware(mode).rank(query, k);
-                    let actual = zero_aware(RankMode::Fused { alpha, pool: 10 }).rank(query, k);
+                    let expected = zero_aware(mode).rank(query, k).unwrap();
+                    let actual = zero_aware(RankMode::Fused { alpha, pool: 10 })
+                        .rank(query, k)
+                        .unwrap();
                     assert_eq!(actual, expected);
                 }
             }
         }
+    }
+
+    struct InvalidEncoder;
+
+    impl Encoder for InvalidEncoder {
+        fn embedding_dim(&self) -> usize {
+            2
+        }
+
+        fn encode(&mut self, text: &str) -> Vec<f32> {
+            match text {
+                "short" => vec![1.0],
+                "long" => vec![1.0, 0.0, 0.0],
+                "nan" => vec![f32::NAN, 1.0],
+                "inf" => vec![f32::INFINITY, 0.0],
+                "huge" => vec![f32::MAX, 0.0],
+                "tiny" => vec![f32::MIN_POSITIVE, 0.0],
+                "zero" => vec![0.0, 0.0],
+                _ => vec![1.0, 0.0],
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_embeddings_refuse_reads_and_writes_atomically() {
+        for mode in [
+            RankMode::Dense,
+            RankMode::Fused {
+                alpha: 0.5,
+                pool: 10,
+            },
+        ] {
+            let mut m = DocumentMemory::new(
+                InvalidEncoder,
+                DocRankConfig {
+                    mode,
+                    ..Default::default()
+                },
+            );
+            m.upsert(1, "valid").unwrap();
+            let baseline = m.rank("valid", 10).unwrap();
+            for malformed in ["short", "long", "nan", "inf"] {
+                let error = if malformed == "short" || malformed == "long" {
+                    DocumentRankError::DimensionMismatch {
+                        expected: 2,
+                        actual: if malformed == "short" { 1 } else { 3 },
+                    }
+                } else {
+                    DocumentRankError::NonFiniteEmbedding
+                };
+                assert_eq!(m.upsert(1, malformed), Err(error.clone()));
+                assert_eq!(m.upsert(2, malformed), Err(error.clone()));
+                assert_eq!(m.rank(malformed, 10), Err(error));
+                assert_eq!(m.len(), 1);
+                assert_eq!(m.rank("valid", 10).unwrap(), baseline);
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_finite_vectors_keep_direction_and_zero_is_distinct() {
+        let mut m = DocumentMemory::new(
+            InvalidEncoder,
+            DocRankConfig {
+                mode: RankMode::Dense,
+                ..Default::default()
+            },
+        );
+        m.upsert(1, "huge").unwrap();
+        m.upsert(2, "tiny").unwrap();
+        m.upsert(3, "zero").unwrap();
+        for query in ["huge", "tiny", "valid"] {
+            assert_eq!(
+                m.rank(query, 10).unwrap(),
+                vec![Scored { id: 1, score: 1.0 }, Scored { id: 2, score: 1.0 },]
+            );
+        }
+        assert!(m.rank("zero", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lexical_endpoints_do_not_require_encoder_output() {
+        for mode in [
+            RankMode::Lexical,
+            RankMode::Fused {
+                alpha: 0.0,
+                pool: 10,
+            },
+        ] {
+            let mut m = DocumentMemory::new(
+                InvalidEncoder,
+                DocRankConfig {
+                    mode,
+                    ..Default::default()
+                },
+            );
+            m.upsert(1, "nan").unwrap();
+            assert_eq!(ids(&m.rank("nan", 10).unwrap()), vec![1]);
+        }
+        let mut m = DocumentMemory::new(
+            InvalidEncoder,
+            DocRankConfig {
+                mode: RankMode::Fused {
+                    alpha: f32::NAN,
+                    pool: 10,
+                },
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            m.upsert(1, "valid"),
+            Err(DocumentRankError::InvalidFusionWeight)
+        );
+        assert!(m.is_empty());
     }
 
     #[test]
@@ -467,9 +668,9 @@ mod tests {
         let mut m = mem(RankMode::Lexical, None);
         assert!(m.delete(0));
         assert!(!m.delete(0));
-        assert_eq!(ids(&m.rank("timeout", 10)), vec![2]);
-        m.upsert(2, "nothing relevant here");
-        assert!(m.rank("timeout", 10).is_empty());
+        assert_eq!(ids(&m.rank("timeout", 10).unwrap()), vec![2]);
+        m.upsert(2, "nothing relevant here").unwrap();
+        assert!(m.rank("timeout", 10).unwrap().is_empty());
         assert_eq!(m.len(), 3);
     }
 
@@ -483,17 +684,17 @@ mod tests {
         };
         let mut m = mem(RankMode::Lexical, Some(prf));
         // "pasta" only hits doc 1; feedback terms (tomato/basil) pull in doc 3 as well.
-        let r = m.rank("pasta", 10);
+        let r = m.rank("pasta", 10).unwrap();
         assert_eq!(ids(&r)[0], 1);
         assert!(ids(&r).contains(&3));
-        assert_eq!(r, m.rank("pasta", 10));
+        assert_eq!(r, m.rank("pasta", 10).unwrap());
     }
 
     #[test]
     fn empty_and_zero_k() {
         let mut m = DocumentMemory::new(CcosEncoder::fit(&corpus(), 64), DocRankConfig::default());
-        assert!(m.rank("x", 5).is_empty());
+        assert!(m.rank("x", 5).unwrap().is_empty());
         let mut m = mem(RankMode::Lexical, None);
-        assert!(m.rank("timeout", 0).is_empty());
+        assert!(m.rank("timeout", 0).unwrap().is_empty());
     }
 }

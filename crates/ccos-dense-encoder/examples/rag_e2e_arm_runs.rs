@@ -78,7 +78,7 @@ fn run() -> Result<(), String> {
     enc.encode_batch(&texts);
     enc.encode_batch(&queries.iter().map(|q| q.1.clone()).collect::<Vec<_>>());
     let mut bm25 = Bm25Index::new(1.2, 0.75);
-    let build = |mode| {
+    let build = |mode| -> Result<DocumentMemory<_>, String> {
         let mut m = DocumentMemory::new(
             enc.clone(),
             DocRankConfig {
@@ -87,15 +87,15 @@ fn run() -> Result<(), String> {
             },
         );
         for (i, d) in texts.iter().enumerate() {
-            m.upsert(i as u64, d);
+            m.upsert(i as u64, d).map_err(|e| e.to_string())?;
         }
-        m
+        Ok(m)
     };
-    let mut dense = build(RankMode::Dense);
+    let mut dense = build(RankMode::Dense)?;
     let mut ccos = build(RankMode::Fused {
         alpha: FROZEN_ALPHA,
         pool: POOL,
-    });
+    })?;
     for (i, d) in texts.iter().enumerate() {
         bm25.add(i as u64, d);
     }
@@ -103,10 +103,10 @@ fn run() -> Result<(), String> {
     let names = ["lexical", "dense", "hybrid", "ccos"];
     for (qid, q) in &queries {
         let rb = bm25.search(q, DEPTH);
-        let rd = dense.rank(q, DEPTH);
+        let rd = dense.rank(q, DEPTH).map_err(|e| e.to_string())?;
         let ids = |v: &[Scored]| v.iter().map(|s| s.id).collect::<Vec<u64>>();
         let rh = reciprocal_rank_fusion(&[ids(&rb), ids(&rd)], 60.0, DEPTH);
-        let rc = ccos.rank(q, DEPTH);
+        let rc = ccos.rank(q, DEPTH).map_err(|e| e.to_string())?;
         for (k, r) in [&rb, &rd, &rh, &rc].into_iter().enumerate() {
             trec(names[k], qid, r, &doc_ids, &mut bufs[k]);
         }

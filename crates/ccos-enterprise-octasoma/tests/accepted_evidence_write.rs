@@ -237,3 +237,63 @@ fn prepared_population_is_bound_to_its_base_generation_and_digest() {
         Err(AcceptedEvidenceWriteError::StalePreparation)
     ));
 }
+
+#[test]
+fn deterministic_preparation_errors_leave_the_owner_and_artifacts_unchanged() {
+    use ccos_enterprise_octasoma::generation::{
+        GOVERNANCE_GENERATIONS_DIR, PROVIDER_GENERATIONS_DIR, PROVIDER_SELECTOR_FILE,
+    };
+    let dir = Directory::new();
+    let mut limited = config();
+    limited.per_tenant_capacity = 2;
+    let store = ProviderGenerationStore::initialize(
+        &dir.0,
+        initial_projection(),
+        limited,
+        &initial_records(),
+    )
+    .unwrap();
+    let snapshot = || {
+        let mut files = BTreeMap::new();
+        for subdir in [GOVERNANCE_GENERATIONS_DIR, PROVIDER_GENERATIONS_DIR] {
+            for entry in fs::read_dir(dir.0.join(subdir)).unwrap() {
+                let path = entry.unwrap().path();
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        let selector = dir.0.join(PROVIDER_SELECTOR_FILE);
+        files.insert(selector.clone(), fs::read(selector).unwrap());
+        files
+    };
+    let before = snapshot();
+    let mut wrong_width = write("wrong-width", b"evidence", [1.0, 0.0]);
+    wrong_width.embedding.pop();
+    let too_large = vec![0; 16 * 1024 * 1024];
+    for invalid in [
+        wrong_width,
+        write("non-finite", b"evidence", [f32::NAN, 1.0]),
+        write("oversize", &too_large, [1.0, 0.0]),
+    ] {
+        assert!(matches!(
+            store.prepare_unverified_evidence(invalid),
+            Err(AcceptedEvidenceWriteError::Generation(_))
+        ));
+        assert_eq!(store.generation(), 0);
+        assert_eq!(store.recovered().stored_records(), 1);
+        assert_eq!(snapshot(), before);
+    }
+    let prepared = store
+        .prepare_unverified_evidence(write("valid", b"valid", [0.0, 1.0]))
+        .unwrap();
+    assert_eq!(snapshot(), before);
+    let (store, receipt) = store.commit_prepared_evidence(prepared).unwrap();
+    assert!(store.matches_evidence_receipt(&receipt));
+    let before = snapshot();
+    assert!(matches!(
+        store.prepare_unverified_evidence(write("full", b"full", [1.0, 0.0])),
+        Err(AcceptedEvidenceWriteError::Generation(_))
+    ));
+    assert_eq!(store.generation(), 1);
+    assert_eq!(snapshot(), before);
+    assert!(store.matches_evidence_receipt(&receipt));
+}

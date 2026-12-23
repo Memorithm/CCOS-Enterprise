@@ -154,6 +154,32 @@ enum GenerationGovernance {
     Immutable(GovernedMemoryProjection),
 }
 
+// Byte-exact in-memory publication plan. It cannot be constructed by a caller.
+struct GenerationArtifacts {
+    generation: u64,
+    config: RecoveryConfig,
+    governance_bytes: Vec<u8>,
+    image: RecoveryImage,
+}
+
+/// An ordinary advance, validated against the exact selected generation.
+/// No filesystem changes occur until this opaque value is committed.
+pub(crate) struct PreparedAdvance {
+    base_generation: u64,
+    base_digest: [u8; 32],
+    tenant: TenantId,
+    artifacts: GenerationArtifacts,
+}
+
+impl std::fmt::Debug for PreparedAdvance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedAdvance")
+            .field("base_generation", &self.base_generation)
+            .field("next_generation", &self.artifacts.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Exclusive owner of one selected provider generation and its exact governance.
 pub struct ProviderGenerationStore {
     root: PathBuf,
@@ -414,8 +440,44 @@ impl ProviderGenerationStore {
         config: RecoveryConfig,
         records: &[RecoveryRecord],
     ) -> Result<Self, ProviderGenerationError> {
-        self.validate_purge_transition(&authority, records)?;
-        self.publish_generation(&authority, config, records)?;
+        let prepared = self.prepare_advance(&authority, config, records)?;
+        self.commit_advance(prepared)
+    }
+
+    /// Validate and encode the entire ordinary generation before any I/O. The
+    /// same immutable bytes are used at publication; no second capture is needed.
+    pub(crate) fn prepare_advance(
+        &self,
+        authority: &GovernedMemoryProjection,
+        config: RecoveryConfig,
+        records: &[RecoveryRecord],
+    ) -> Result<PreparedAdvance, ProviderGenerationError> {
+        self.validate_purge_transition(authority, records)?;
+        let artifacts = self.build_generation_artifacts(authority, config, records)?;
+        Ok(PreparedAdvance {
+            base_generation: self.generation,
+            base_digest: self.recovered.digest(),
+            tenant: self.tenant.clone(),
+            artifacts,
+        })
+    }
+
+    pub(crate) fn matches_prepared_advance(&self, prepared: &PreparedAdvance) -> bool {
+        self.generation == prepared.base_generation
+            && self.recovered.digest() == prepared.base_digest
+            && self.tenant == prepared.tenant
+    }
+
+    pub(crate) fn commit_advance(
+        self,
+        prepared: PreparedAdvance,
+    ) -> Result<Self, ProviderGenerationError> {
+        if !self.matches_prepared_advance(&prepared) {
+            return Err(ProviderGenerationError::Invalid(
+                "stale generation preparation",
+            ));
+        }
+        self.publish_artifacts(prepared.artifacts)?;
         let root = self.root.clone();
         let tenant = self.tenant.clone();
         let cipher = self.cipher.clone();
@@ -423,21 +485,51 @@ impl ProviderGenerationStore {
         Self::open_with_cipher(&root, tenant, cipher)
     }
 
+    fn build_generation_artifacts(
+        &self,
+        authority: &GovernedMemoryProjection,
+        config: RecoveryConfig,
+        records: &[RecoveryRecord],
+    ) -> Result<GenerationArtifacts, ProviderGenerationError> {
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(ProviderGenerationError::GenerationOverflow)?;
+        let governance_bytes = encode_governed_memory_projection(authority)?;
+        let current = decode_governed_memory_projection(&governance_bytes, &self.tenant)?;
+        let image = RecoveryImage::capture(&current, config, records)?;
+        Ok(GenerationArtifacts {
+            generation,
+            config,
+            governance_bytes,
+            image,
+        })
+    }
+
+    // Purge retains its existing intent and checkpoint protocol. It is the only
+    // path that may publish a changed purge history.
     fn publish_generation(
         &self,
         authority: &GovernedMemoryProjection,
         config: RecoveryConfig,
         records: &[RecoveryRecord],
     ) -> Result<(), ProviderGenerationError> {
+        let artifacts = self.build_generation_artifacts(authority, config, records)?;
+        self.publish_artifacts(artifacts)
+    }
+
+    fn publish_artifacts(
+        &self,
+        artifacts: GenerationArtifacts,
+    ) -> Result<(), ProviderGenerationError> {
+        let GenerationArtifacts {
+            generation,
+            config,
+            governance_bytes,
+            image,
+        } = artifacts;
         let root = &self.root;
         let tenant = &self.tenant;
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(ProviderGenerationError::GenerationOverflow)?;
-        let governance_bytes = encode_governed_memory_projection(authority)?;
-        let current = decode_governed_memory_projection(&governance_bytes, tenant)?;
-        let image = RecoveryImage::capture(&current, config, records)?;
 
         let governance_generations = root.join(GOVERNANCE_GENERATIONS_DIR);
         ensure_directory(&governance_generations)?;

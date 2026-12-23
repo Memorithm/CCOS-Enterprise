@@ -2163,15 +2163,17 @@ fn sharded_recall_uses_global_verified_index_and_current_exact_sources() {
     ];
     let mut served =
         ServerProcess::spawn_with_env(&state, &primary_path, &token, &public, None, &env);
-    assert!(
-        ProviderGenerationStore::open(&extra_path, TenantId::validated("acme").unwrap()).is_err()
-    );
+    // A child spawn is not a readiness barrier. Wait for a response proving
+    // startup acquired the extra provider owner before checking exclusivity.
     let tools = served.request(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":null}));
     assert!(tools["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .any(|v| v["name"] == SHARDED_TOOL));
+    assert!(
+        ProviderGenerationStore::open(&extra_path, TenantId::validated("acme").unwrap()).is_err()
+    );
     let actual = served.request(shard_query(2, "maintenance pump"));
     assert_ne!(actual["result"]["isError"], true, "{actual}");
     let expected = reference["result"]["structuredContent"]["items"]

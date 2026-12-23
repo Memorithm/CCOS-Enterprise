@@ -90,9 +90,39 @@ pub fn source_proof_pin(asset: &str, payload: Digest, family: Digest) -> ProofPi
     }
 }
 
+/// Independently supplied expected selector, not derived from the file it
+/// authorizes. Plaintext development profile only; no request may set it.
+#[derive(Debug, Clone)]
+pub struct JournalSetup {
+    pub root: std::path::PathBuf,
+    pub expected: crate::connection_journal::Head,
+}
+
+enum IndexSource {
+    Catalog(Box<ConnectionIndex>),
+    #[cfg(unix)]
+    Journal(Box<crate::connection_store::Store>),
+}
+impl IndexSource {
+    fn index(&self) -> Result<&ConnectionIndex, String> {
+        match self {
+            Self::Catalog(index) => Ok(index),
+            #[cfg(unix)]
+            Self::Journal(store) => store.index().map_err(|e| e.to_string()),
+        }
+    }
+    fn journal_head(&self) -> Result<Option<crate::connection_journal::Head>, String> {
+        match self {
+            Self::Catalog(_) => Ok(None),
+            #[cfg(unix)]
+            Self::Journal(store) => store.head().map(Some).map_err(|e| e.to_string()),
+        }
+    }
+}
+
 pub struct GovernedConnectionCatalog {
     scope: Scope,
-    index: ConnectionIndex,
+    index: IndexSource,
     bootstrap: BTreeSet<ProofPin>,
     on_demand: BTreeSet<ProofPin>,
     catalog_sha256: Digest,
@@ -104,6 +134,16 @@ impl GovernedConnectionCatalog {
         store: &ProviderGenerationStore,
         expected: ExpectedCatalog,
         bytes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_bytes_with_journal(deployment, store, expected, bytes, None)
+    }
+
+    pub fn from_bytes_with_journal(
+        deployment: &Deployment,
+        store: &ProviderGenerationStore,
+        expected: ExpectedCatalog,
+        bytes: &[u8],
+        journal: Option<&JournalSetup>,
     ) -> Result<Self, String> {
         if bytes.is_empty()
             || bytes.len() > MAX_CATALOG_BYTES
@@ -186,9 +226,60 @@ impl GovernedConnectionCatalog {
                 on_demand.insert(pin);
             }
         }
-        let index = deployment
-            .open_connection_index(tenant, scope, wire.snapshot)
-            .map_err(|e| format!("connection catalog policy: {e:?}"))?;
+        let index = if let Some(setup) = journal {
+            #[cfg(not(unix))]
+            {
+                let _ = setup;
+                return Err("connection journal requires Unix development profile".into());
+            }
+            #[cfg(unix)]
+            {
+                let provider_root =
+                    std::fs::canonicalize(store.root()).map_err(|e| e.to_string())?;
+                let journal_root = std::fs::canonicalize(&setup.root).map_err(|e| e.to_string())?;
+                if journal_root.starts_with(&provider_root)
+                    || provider_root.starts_with(&journal_root)
+                {
+                    return Err("connection journal must be separate from provider root".into());
+                }
+                let base_bytes = serde_json::to_vec(&wire.snapshot).map_err(|e| e.to_string())?;
+                let anchor = crate::connection_journal::anchor(&base_bytes, scope)
+                    .map_err(|e| format!("connection journal base: {e:?}"))?;
+                if setup.expected.scope != scope
+                    || setup.expected.base != anchor.base
+                    || setup.expected.base_epoch != anchor.base_epoch
+                {
+                    return Err("connection journal does not match pinned catalog base".into());
+                }
+                let (registry, policy) = deployment
+                    .connection_policy_snapshot(tenant)
+                    .ok_or("connection journal policy inactive")?;
+                let journal = crate::connection_store::Store::open(
+                    &setup.root,
+                    &registry,
+                    &policy,
+                    setup.expected,
+                )
+                .map_err(|e| format!("connection journal: {e}"))?;
+                if journal
+                    .index()
+                    .map_err(|e| e.to_string())?
+                    .snapshot()
+                    .versions
+                    .iter()
+                    .any(|v| !known.contains_key(&v.proof))
+                {
+                    return Err("journal version has no pinned evidence binding".into());
+                }
+                IndexSource::Journal(Box::new(journal))
+            }
+        } else {
+            IndexSource::Catalog(Box::new(
+                deployment
+                    .open_connection_index(tenant, scope, wire.snapshot)
+                    .map_err(|e| format!("connection catalog policy: {e:?}"))?,
+            ))
+        };
         let authority = Authority {
             scope,
             proofs: &on_demand,
@@ -273,18 +364,22 @@ impl GovernedConnectionCatalog {
             limits: args.limits,
         };
         let plan = deployment
-            .plan_connections(tenant, &self.index, mode, query, &authority)
+            .plan_connections(tenant, self.index.index()?, mode, query, &authority)
             .map_err(|e| format!("connection plan: {e:?}"))?;
         let tool = match mode {
             ReadMode::Active => ACTIVE_CONNECTIONS_TOOL,
             ReadMode::DormantPreview => DORMANT_CONNECTIONS_TOOL,
             ReadMode::Historical => HISTORICAL_CONNECTIONS_TOOL,
         };
-        let result = json!({"content":[{"type":"text","text":format!("CCOS planned {} relationship metadata entries",plan.links.len())}],"structuredContent":{
+        let mut result = json!({"content":[{"type":"text","text":format!("CCOS planned {} relationship metadata entries",plan.links.len())}],"structuredContent":{
             "tool":tool,"tenant":tenant.as_str(),"provider_generation":self.scope.provider_generation,
             "provider_image_sha256":self.scope.provider_image,"projection_sha256":self.scope.projection,"checkpoint_sha256":self.scope.checkpoint,
             "catalog_sha256":self.catalog_sha256,"links":plan.links,
             "planned_body_bytes":plan.body_bytes,"actual_body_reads":0,"publication":"preview_only","scope":"verified_connection_metadata_not_model_inference"}});
+        if let Some(head) = self.index.journal_head()? {
+            result["structuredContent"]["journal_epoch"] = json!(head.epoch);
+            result["structuredContent"]["journal_tail_sha256"] = json!(head.tail);
+        }
         args.result_limit.check(&result)?;
         Ok(result)
     }

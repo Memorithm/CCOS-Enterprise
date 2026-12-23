@@ -148,7 +148,7 @@ use ccos_enterprise_mcp::governed_advanced_qpages::{
 };
 use ccos_enterprise_mcp::governed_connections::{
     connection_mode, connection_tool_spec, govern_connection_catalog, ExpectedCatalog,
-    GovernedConnectionCatalog, CONNECTION_TOOLS, MAX_CATALOG_BYTES,
+    GovernedConnectionCatalog, JournalSetup, CONNECTION_TOOLS, MAX_CATALOG_BYTES,
 };
 use ccos_enterprise_mcp::governed_qpage_result::{
     governed_cost_bounded_tool_spec, GOVERNED_COST_BOUNDED_RECALL_TOOL,
@@ -159,6 +159,7 @@ use ccos_enterprise_qpages::AdvancedQPageVariant;
 struct ConnectionStartup {
     path: PathBuf,
     expected: ExpectedCatalog,
+    journal: Option<JournalSetup>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +182,7 @@ struct Config {
     /// restored authority; read requests still pass the durable variant gate.
     bootstrap_cost_bounded: bool,
     connection_catalog: Option<ConnectionStartup>,
+    segmented_provider: bool,
 }
 
 impl Config {
@@ -229,23 +231,56 @@ impl Config {
                     .into(),
             ),
         };
-        let connection_catalog=match(std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CATALOG"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CATALOG_SHA256"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CHECKPOINT_SHA256"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT")){
+        let mut connection_catalog=match(std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CATALOG"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CATALOG_SHA256"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CHECKPOINT_SHA256"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT")){
             (None,None,None,None)=>None,
             (Some(path),Some(catalog),Some(checkpoint),Some(count)) if governed_memory_root.is_some() && envelope.is_none() && !path.is_empty()=>{
                 let catalog=catalog.to_str().ok_or("connection catalog digest is not UTF-8")?;
                 let checkpoint=checkpoint.to_str().ok_or("connection checkpoint digest is not UTF-8")?;
                 let expert_count=count.to_str().ok_or("connection expert count is not UTF-8")?.parse::<u32>().map_err(|_|"invalid connection expert count")?;
                 if expert_count==0 || expert_count>1_000_000{return Err("connection expert count exceeds ceiling".into());}
-                Some(ConnectionStartup{path:PathBuf::from(path),expected:ExpectedCatalog{catalog_sha256:decode_hex_32(catalog)?,checkpoint_sha256:decode_hex_32(checkpoint)?,expert_count}})
+                Some(ConnectionStartup{path:PathBuf::from(path),expected:ExpectedCatalog{catalog_sha256:decode_hex_32(catalog)?,checkpoint_sha256:decode_hex_32(checkpoint)?,expert_count}, journal:None})
             }
             _=>return Err("connection catalog requires all four pins and a plaintext governed provider; encrypted catalog support is not configured".into()),
         };
+        match (
+            std::env::var_os("CCOS_ENTERPRISE_CONNECTION_JOURNAL_ROOT"),
+            std::env::var_os("CCOS_ENTERPRISE_CONNECTION_JOURNAL_HEAD"),
+        ) {
+            (None, None) => {}
+            (Some(root), Some(head)) if !root.is_empty() => {
+                let config = connection_catalog
+                    .as_mut()
+                    .ok_or("journal requires pinned connection catalog")?;
+                let head = head.to_str().ok_or("journal head is not UTF-8")?;
+                if head.len() > 4096 {
+                    return Err("connection journal head exceeds limit".into());
+                }
+                let expected = serde_json::from_str(head)
+                    .map_err(|e| format!("connection journal head: {e}"))?;
+                config.journal = Some(JournalSetup {
+                    root: root.into(),
+                    expected,
+                });
+            }
+            _ => {
+                return Err(
+                    "connection journal requires root and independently expected head".into(),
+                )
+            }
+        }
         if connection_catalog.is_some()
             && data_at_rest_profile_from(std::env::var("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE"))?
                 != "development"
         {
             return Err("connection catalog preview is restricted to development profile pending at-rest qualification".into());
         }
+        let segmented_provider = match std::env::var("CCOS_ENTERPRISE_SEGMENTED_PROVIDER") {
+            Err(std::env::VarError::NotPresent)=>false,
+            Ok(value) if value=="0"=>false,
+            Ok(value) if value=="1" && governed_memory_root.is_some() && envelope.is_none()
+                && data_at_rest_profile_from(std::env::var("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE"))?=="development"=>true,
+            _=>return Err("segmented provider requires explicit development plaintext profile with governed provider".into()),
+        };
         let state_dir = PathBuf::from(required_env("CCOS_ENTERPRISE_STATE_DIR")?);
         validate_data_at_rest_profile(
             &tenant,
@@ -279,6 +314,7 @@ impl Config {
             document_ranker,
             bootstrap_cost_bounded,
             connection_catalog,
+            segmented_provider,
         })
     }
 }
@@ -1635,11 +1671,22 @@ impl Server {
                             .read_to_end(&mut bytes)
                     })
                     .map_err(|e| format!("connection catalog read: {e}"))?;
-                GovernedConnectionCatalog::from_bytes(
+                if let Some(journal) = &setup.journal {
+                    reject_symlink_components(&journal.root, "connection journal")?;
+                    let root = fs::canonicalize(&journal.root).map_err(|e| e.to_string())?;
+                    let state = fs::canonicalize(&config.state_dir).map_err(|e| e.to_string())?;
+                    if root.starts_with(&state) || state.starts_with(&root) {
+                        return Err(
+                            "connection journal must be separate from state directory".into()
+                        );
+                    }
+                }
+                GovernedConnectionCatalog::from_bytes_with_journal(
                     front_door.deployment(),
                     store,
                     setup.expected,
                     &bytes,
+                    setup.journal.as_ref(),
                 )
             })
             .transpose()?;
@@ -2789,7 +2836,11 @@ fn open_governed_provider(
             root, tenant,
         ),
     };
-    result.map_err(|e| format!("cannot open governed provider generation: {e}"))
+    let mut store = result.map_err(|e| format!("cannot open governed provider generation: {e}"))?;
+    if config.segmented_provider {
+        store.enable_segmented_append().map_err(|e| e.to_string())?;
+    }
+    Ok(store)
 }
 
 #[cfg(test)]
@@ -2956,6 +3007,7 @@ mod tests {
             document_ranker: ccos_enterprise_mcp::DocumentRanker::lexical(),
             bootstrap_cost_bounded: false,
             connection_catalog: None,
+            segmented_provider: false,
         }
     }
 

@@ -415,10 +415,10 @@ impl RecoveredGovernedMemory {
             let Some(descriptor) = current.graph.descriptor(&record.asset_id) else {
                 continue;
             };
-            if !current
+            if current
                 .trust
                 .get(&record.asset_id)
-                .is_some_and(|trust| trust.state() == MemoryValidationState::Verified)
+                .is_none_or(|trust| trust.state() != MemoryValidationState::Verified)
             {
                 continue;
             }
@@ -455,9 +455,9 @@ impl RecoveredGovernedMemory {
         let mut result = BTreeMap::new();
         let mut total = 0usize;
         for record in &self.records {
-            if !verified
+            if verified
                 .get(&record.asset_id)
-                .is_some_and(|receipt| receipt.on_demand)
+                .is_none_or(|receipt| !receipt.on_demand)
             {
                 continue;
             }

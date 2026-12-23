@@ -230,7 +230,7 @@ impl Config {
                 }
                 let tenant_id = ccos_enterprise_tenancy::TenantId::validated(&tenant)
                     .ok_or("invalid encrypted tenant")?;
-                ccos_enterprise_envelope::vault::from_config_file(tenant_id, &PathBuf::from(path))
+                ccos_enterprise_envelope::from_config_file(tenant_id, &PathBuf::from(path))
                     .map_err(|e| e.to_string())
             })
             .transpose()?;

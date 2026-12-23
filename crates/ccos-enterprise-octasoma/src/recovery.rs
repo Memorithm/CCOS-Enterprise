@@ -21,7 +21,8 @@ use ccos_enterprise_memory::{
     MemoryRecallBudgetError,
 };
 use ccos_enterprise_tenancy::TenantScope;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::{EnterpriseMemoryError, EnterpriseOctaSoma, GovernedMemoryWrite, MemoryAssetId};
@@ -178,6 +179,75 @@ struct WireRecord {
     forgotten: bool,
 }
 
+// Keep the existing wire schema, field order, and bit-preserving numeric
+// representation. Only capture changes its ownership: no second population
+// of payloads, identifiers, or converted embedding vectors is materialized.
+#[derive(Serialize)]
+struct BorrowedWireImage<'a> {
+    version: u32,
+    backend_revision: &'static str,
+    config: RecoveryConfig,
+    governance: &'a str,
+    records: BorrowedWireRecords<'a>,
+}
+
+struct BorrowedWireRecords<'a>(&'a [RecoveryRecord]);
+struct EmbeddingBits<'a>(&'a [f32]);
+
+#[derive(Serialize)]
+struct BorrowedWireRecord<'a> {
+    asset_id: &'a str,
+    embedding_bits: EmbeddingBits<'a>,
+    payload: &'a [u8],
+    forgotten: bool,
+}
+
+impl Serialize for EmbeddingBits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            seq.serialize_element(&value.to_bits())?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for BorrowedWireRecords<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for record in self.0 {
+            seq.serialize_element(&BorrowedWireRecord {
+                asset_id: record.asset_id.as_str(),
+                embedding_bits: EmbeddingBits(&record.embedding),
+                payload: &record.payload,
+                forgotten: record.forgotten,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+fn encode_recovery_wire(
+    config: RecoveryConfig,
+    governance: &str,
+    records: &[RecoveryRecord],
+) -> Result<Vec<u8>, serde_json::Error> {
+    let wire = BorrowedWireImage {
+        version: if records.iter().any(RecoveryRecord::is_physically_purged) {
+            PURGE_FORMAT_VERSION
+        } else {
+            FORMAT_VERSION
+        },
+        backend_revision: BACKEND_REVISION,
+        config,
+        governance,
+        records: BorrowedWireRecords(records),
+    };
+    let mut output = LimitedOutput(Vec::new());
+    serde_json::to_writer(&mut output, &wire)?;
+    Ok(output.0)
+}
+
 /// Validated immutable bytes plus their SHA-256 receipt.
 ///
 /// The receipt must be retained by the caller's trusted publication mechanism.
@@ -212,33 +282,10 @@ impl RecoveryImage {
         let governance =
             encode_governed_memory_projection(authority).map_err(RecoveryError::Projection)?;
         validate_records(authority, config, records)?;
-        let wire = WireImage {
-            version: if records.iter().any(RecoveryRecord::is_physically_purged) {
-                PURGE_FORMAT_VERSION
-            } else {
-                FORMAT_VERSION
-            },
-            backend_revision: BACKEND_REVISION.into(),
-            config,
-            governance: String::from_utf8(governance)
-                .map_err(|_| RecoveryError::Invalid("non-UTF8 governance"))?,
-            records: records
-                .iter()
-                .map(|record| WireRecord {
-                    asset_id: record.asset_id.as_str().into(),
-                    embedding_bits: record
-                        .embedding
-                        .iter()
-                        .map(|value| value.to_bits())
-                        .collect(),
-                    payload: record.payload.clone(),
-                    forgotten: record.forgotten,
-                })
-                .collect(),
-        };
-        let mut output = LimitedOutput(Vec::new());
-        serde_json::to_writer(&mut output, &wire).map_err(RecoveryError::Json)?;
-        let bytes = output.0;
+        let governance = std::str::from_utf8(&governance)
+            .map_err(|_| RecoveryError::Invalid("non-UTF8 governance"))?;
+        let bytes =
+            encode_recovery_wire(config, governance, records).map_err(RecoveryError::Json)?;
         let digest = Sha256::digest(&bytes).into();
         Ok(Self { bytes, digest })
     }
@@ -673,6 +720,97 @@ fn io_error(path: &Path, source: io::Error) -> RecoveryError {
     RecoveryError::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod wire_capture_tests {
+    use super::*;
+
+    fn owned_wire(config: RecoveryConfig, governance: &str, records: &[RecoveryRecord]) -> Vec<u8> {
+        let wire = WireImage {
+            version: if records.iter().any(RecoveryRecord::is_physically_purged) {
+                PURGE_FORMAT_VERSION
+            } else {
+                FORMAT_VERSION
+            },
+            backend_revision: BACKEND_REVISION.into(),
+            config,
+            governance: governance.into(),
+            records: records
+                .iter()
+                .map(|record| WireRecord {
+                    asset_id: record.asset_id.as_str().into(),
+                    embedding_bits: record
+                        .embedding
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect(),
+                    payload: record.payload.clone(),
+                    forgotten: record.forgotten,
+                })
+                .collect(),
+        };
+        let mut output = LimitedOutput(Vec::new());
+        serde_json::to_writer(&mut output, &wire).unwrap();
+        output.0
+    }
+
+    #[test]
+    fn borrowed_wire_matches_legacy_bytes_with_binary_payload_and_tombstones() {
+        let config = RecoveryConfig {
+            dimension: 4,
+            simhash_bits: 64,
+            per_tenant_capacity: 32,
+            seed: 0x1234,
+        };
+        let mut records = vec![
+            RecoveryRecord {
+                asset_id: MemoryAssetId::new("record-a").unwrap(),
+                embedding: vec![1.0, -0.0, f32::from_bits(1), f32::MAX],
+                payload: (0..=255).collect(),
+                forgotten: false,
+            },
+            RecoveryRecord {
+                asset_id: MemoryAssetId::new("record-b").unwrap(),
+                embedding: vec![-1.0, -f32::MIN_POSITIVE, 0.0, 0.75],
+                payload: vec![b'\n', b'"', 0, 255],
+                forgotten: true,
+            },
+        ];
+        let governance = r#"{"note":"éducation \"quoted\"","nested":{"x":1}}"#;
+        for include_tombstone in [false, true] {
+            if include_tombstone {
+                records.push(RecoveryRecord::physical_tombstone(
+                    MemoryAssetId::new("record-c").unwrap(),
+                ));
+            }
+            for end in 0..=records.len() {
+                let rows = &records[..end];
+                let expected = owned_wire(config, governance, rows);
+                let actual = encode_recovery_wire(config, governance, rows).unwrap();
+                assert_eq!(actual, expected);
+                let decoded: WireImage = serde_json::from_slice(&actual).unwrap();
+                assert_eq!(decoded.records.len(), rows.len());
+                for (wire, row) in decoded.records.iter().zip(rows) {
+                    assert_eq!(wire.asset_id, row.asset_id.as_str());
+                    assert_eq!(wire.payload, row.payload);
+                    assert_eq!(wire.forgotten, row.forgotten);
+                    assert_eq!(
+                        wire.embedding_bits,
+                        row.embedding
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+        }
+        records.reverse();
+        assert_eq!(
+            encode_recovery_wire(config, governance, &records).unwrap(),
+            owned_wire(config, governance, &records)
+        );
     }
 }
 

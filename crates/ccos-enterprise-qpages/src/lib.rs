@@ -8,7 +8,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub mod budget;
+pub mod causal;
+pub mod evidence;
+pub mod federated;
+pub mod hierarchy;
 pub mod policy;
+pub mod probabilistic;
+pub mod temporal;
 
 /// The ten advanced Q-Page variants planned for the product line.
 /// Standard primitives are in `ccos-core`; anything here is additive and

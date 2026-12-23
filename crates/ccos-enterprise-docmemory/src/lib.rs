@@ -475,7 +475,7 @@ mod append_projection_tests {
         let other = TenantId::new("other").unwrap();
         let spaces = [MemorySpace::Tenant, MemorySpace::project("p1").unwrap()];
         let ids: Vec<_> = (0..256)
-            .map(|i| MemoryAssetId::new(&format!("asset-{i}")).unwrap())
+            .map(|i| MemoryAssetId::new(format!("asset-{i}")).unwrap())
             .collect();
         let texts: Vec<_> = (0..256)
             .map(|i| format!("machine eau diagnostic groupe {}", i % 11))

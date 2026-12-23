@@ -14,11 +14,11 @@
 //!   union of both candidate pools.
 //!
 //! Everything is deterministic: ties break on ascending id, iteration is over ordered maps. Deletes
-//! and replacements take effect immediately (the lexical index is rebuilt lazily on the next query,
-//! so corpus statistics never include removed text). No governance (tenant, ACL, lineage) is applied
+//! and replacements take effect immediately (once built, the lexical index updates only affected
+//! postings; corpus statistics never include removed text). No governance (tenant, ACL, lineage) is applied
 //! here; callers must filter the corpus they insert.
 
-use crate::retrieval::{bm25_tokenize, vector, Bm25Index, Encoder, EncodingError, Scored};
+use crate::retrieval::{bm25_tokenize, vector, Encoder, EncodingError, Scored};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// RM3-style pseudo-relevance feedback for the lexical path.
@@ -76,7 +76,7 @@ impl Default for DocRankConfig {
     }
 }
 
-/// A document encoder returned an invalid embedding or scoring configuration.
+/// A document encoding, scoring configuration, or derived-index failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentRankError {
     Encoding(EncodingError),
@@ -84,6 +84,7 @@ pub enum DocumentRankError {
     DimensionMismatch { expected: usize, actual: usize },
     NonFiniteEmbedding,
     InvalidFusionWeight,
+    LexicalIndexCapacity,
 }
 
 impl std::fmt::Display for DocumentRankError {
@@ -96,6 +97,7 @@ impl std::fmt::Display for DocumentRankError {
             }
             Self::NonFiniteEmbedding => f.write_str("embedding contains a non-finite value"),
             Self::InvalidFusionWeight => f.write_str("fusion weight must be finite and in [0, 1]"),
+            Self::LexicalIndexCapacity => f.write_str("lexical index could not be rebuilt safely"),
         }
     }
 }
@@ -138,6 +140,281 @@ fn checked_embedding<E: Encoder>(
     Ok(vector::normalized(&scaled))
 }
 
+/// Mutable derived index private to DocumentMemory. The document map is the
+/// sole owner of text and supplies the old body for removal. Retokenize only
+/// that body; no duplicate vocabulary strings or per-document term list.
+#[derive(Debug)]
+struct MutableBm25Index {
+    k1: f32,
+    b: f32,
+    postings: BTreeMap<String, Vec<(u64, u32, u32)>>, // id, tf, length
+    document_count: usize,
+    total_len: u64,
+}
+
+impl MutableBm25Index {
+    fn new(k1: f32, b: f32) -> Self {
+        Self {
+            k1,
+            b,
+            postings: BTreeMap::new(),
+            document_count: 0,
+            total_len: 0,
+        }
+    }
+
+    // A false return invalidates the entire disposable index; callers must
+    // never keep a partially updated posting set. The authoritative text map
+    // is not changed by this method.
+    fn insert(&mut self, id: u64, text: &str) -> bool {
+        let tokens = bm25_tokenize(text);
+        let Ok(len) = u32::try_from(tokens.len()) else {
+            return false;
+        };
+        let Some(document_count) = self.document_count.checked_add(1) else {
+            return false;
+        };
+        let Some(total_len) = self.total_len.checked_add(u64::from(len)) else {
+            return false;
+        };
+        let mut frequencies = BTreeMap::<String, u32>::new();
+        for token in tokens {
+            *frequencies.entry(token).or_default() += 1;
+        }
+        for (term, tf) in frequencies {
+            let posting = self.postings.entry(term).or_default();
+            if posting.last().is_none_or(|entry| entry.0 < id) {
+                // Initial construction is in ascending document order.
+                posting.push((id, tf, len));
+            } else {
+                let position = posting.partition_point(|entry| entry.0 < id);
+                if posting.get(position).is_some_and(|entry| entry.0 == id) {
+                    return false;
+                }
+                posting.insert(position, (id, tf, len));
+            }
+        }
+        self.document_count = document_count;
+        self.total_len = total_len;
+        true
+    }
+
+    // Only the owning DocumentMemory calls this with the exact previous text.
+    // Validate affected postings before retaining the updated derived index.
+    fn remove(&mut self, id: u64, text: &str) -> bool {
+        let tokens = bm25_tokenize(text);
+        let Ok(len) = u32::try_from(tokens.len()) else {
+            return false;
+        };
+        let Some(total_len) = self.total_len.checked_sub(u64::from(len)) else {
+            return false;
+        };
+        let Some(document_count) = self.document_count.checked_sub(1) else {
+            return false;
+        };
+        let mut frequencies = BTreeMap::<String, u32>::new();
+        for token in tokens {
+            *frequencies.entry(token).or_default() += 1;
+        }
+        for (term, tf) in frequencies {
+            let Some(posting) = self.postings.get_mut(&term) else {
+                return false;
+            };
+            let Ok(position) = posting.binary_search_by_key(&id, |entry| entry.0) else {
+                return false;
+            };
+            if posting[position] != (id, tf, len) {
+                return false;
+            }
+            posting.remove(position);
+            if posting.is_empty() {
+                self.postings.remove(&term);
+            }
+        }
+        self.total_len = total_len;
+        self.document_count = document_count;
+        true
+    }
+
+    fn doc_freq(&self, term: &str) -> usize {
+        self.postings.get(&term.to_lowercase()).map_or(0, Vec::len)
+    }
+
+    fn scores(
+        &self,
+        terms: impl IntoIterator<Item = (String, Option<f32>)>,
+        k: usize,
+    ) -> Vec<Scored> {
+        if k == 0 || self.document_count == 0 {
+            return Vec::new();
+        }
+        let n = self.document_count as f32;
+        let avgdl = self.total_len as f32 / n;
+        let mut acc = BTreeMap::<u64, f32>::new();
+        for (term, weight) in terms {
+            let Some(postings) = self.postings.get(&term) else {
+                continue;
+            };
+            let df = postings.len() as f32;
+            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+            for &(id, tf, dl) in postings {
+                let tf = tf as f32;
+                let dl = dl as f32;
+                let denom = tf + self.k1 * (1.0 - self.b + self.b * dl / avgdl);
+                // Keep both legacy multiplication orders and f32 reductions.
+                let contribution = match weight {
+                    Some(w) => w * idf * tf * (self.k1 + 1.0) / denom,
+                    None => idf * tf * (self.k1 + 1.0) / denom,
+                };
+                *acc.entry(id).or_default() += contribution;
+            }
+        }
+        let mut ranked: Vec<_> = acc
+            .into_iter()
+            .map(|(id, score)| Scored { id, score })
+            .collect();
+        // A finite score and unique document id define a total order. Keep
+        // only the selected k before sorting, without changing tie-breaks.
+        // Preserve the established full-sort behavior for unusual nonfinite
+        // configurations rather than applying a non-total partition relation.
+        if k < ranked.len() && ranked.iter().all(|entry| entry.score.is_finite()) {
+            ranked.select_nth_unstable_by(k, compare_scored);
+            ranked.truncate(k);
+            sort_scored(&mut ranked);
+        } else {
+            sort_scored(&mut ranked);
+            ranked.truncate(k);
+        }
+        ranked
+    }
+
+    fn search(&self, query: &str, k: usize) -> Vec<Scored> {
+        let mut seen = std::collections::BTreeSet::new();
+        let terms = bm25_tokenize(query)
+            .into_iter()
+            .filter(|term| seen.insert(term.clone()))
+            .map(|term| (term, None));
+        self.scores(terms, k)
+    }
+
+    fn search_weighted(&self, terms: &[(String, f32)], k: usize) -> Vec<Scored> {
+        let mut weights = BTreeMap::<String, f32>::new();
+        for (term, w) in terms {
+            let term = term.to_lowercase();
+            if self.postings.contains_key(&term) {
+                *weights.entry(term).or_default() += *w;
+            }
+        }
+        // A rebuild inserts documents by ascending id, assigning new term ids
+        // in lexical order within the first document containing each term.
+        // Match that order, including after replacement/deletion, for bit parity.
+        let mut ordered: Vec<_> = weights.into_iter().collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            self.postings[a]
+                .first()
+                .map(|entry| entry.0)
+                .cmp(&self.postings[b].first().map(|entry| entry.0))
+                .then(a.cmp(b))
+        });
+        self.scores(ordered.into_iter().map(|(term, w)| (term, Some(w))), k)
+    }
+}
+
+#[cfg(test)]
+mod mutable_bm25_tests {
+    use super::*;
+
+    fn bits(scores: Vec<Scored>) -> Vec<(u64, u32)> {
+        scores
+            .into_iter()
+            .map(|s| (s.id, s.score.to_bits()))
+            .collect()
+    }
+
+    #[test]
+    fn mutation_parity_against_sorted_rebuild() {
+        let docs = [
+            "",
+            "pompe pompe pression",
+            "PRESSURE valve pompe",
+            "pression fuite",
+            "étanchéité pressure valve",
+            "absence de fuite",
+            "valve pressure valve valve",
+            "pompe étanchéité cause",
+            "Δ mesure 123",
+            "unmatched",
+        ];
+        let queries = [
+            "pompe pressure valve",
+            "fuite absence pression",
+            "étanchéité pompe pompe",
+            "Δ 123",
+            "valve PRESSURE",
+            "",
+            "impossible",
+        ];
+        let mut state = 0x9e3779b9_u32;
+        let mut live = BTreeMap::<u64, &str>::new();
+        let mut inc = MutableBm25Index::new(1.2, 0.75);
+        for step in 0..1024_u64 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let id = u64::from((state >> 8) % 31);
+            if state % 4 == 0 {
+                if let Some(old) = live.remove(&id) {
+                    assert!(inc.remove(id, old));
+                }
+            } else {
+                let body = docs[((state >> 16) as usize) % docs.len()];
+                if let Some(old) = live.insert(id, body) {
+                    assert!(inc.remove(id, old));
+                }
+                assert!(inc.insert(id, body));
+            }
+            let mut reference = crate::retrieval::Bm25Index::default();
+            for (&id, &body) in &live {
+                reference.add(id, body);
+            }
+            assert_eq!(inc.document_count, live.len());
+            assert_eq!(
+                inc.total_len,
+                live.values()
+                    .map(|s| bm25_tokenize(s).len() as u64)
+                    .sum::<u64>()
+            );
+            for q in queries {
+                let mut terms: Vec<_> = bm25_tokenize(q)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t, [0.11, 0.63, -0.07, 0.31][i % 4]))
+                    .collect();
+                terms.push(("POMPE".to_string(), 0.19));
+                for (term, _) in &terms {
+                    assert_eq!(inc.doc_freq(term), reference.doc_freq(term));
+                }
+                for k in [0, 1, 7, 100] {
+                    assert_eq!(
+                        bits(inc.search(q, k)),
+                        bits(reference.search(q, k)),
+                        "step={step}"
+                    );
+                    assert_eq!(
+                        bits(inc.search_weighted(&terms, k)),
+                        bits(reference.search_weighted(&terms, k)),
+                        "step={step}"
+                    );
+                }
+            }
+        }
+        for (&id, &text) in &live {
+            assert!(inc.remove(id, text));
+        }
+        assert!(inc.postings.is_empty());
+        assert_eq!(inc.document_count, 0);
+        assert_eq!(inc.total_len, 0);
+    }
+}
+
 /// A flat, deterministic document store that ranks its documents for a query.
 pub struct DocumentMemory<E: Encoder> {
     encoder: E,
@@ -145,7 +422,7 @@ pub struct DocumentMemory<E: Encoder> {
     config: DocRankConfig,
     docs: BTreeMap<u64, String>,
     vectors: BTreeMap<u64, Vec<f32>>,
-    lexical: Option<Bm25Index>,
+    lexical: Option<MutableBm25Index>,
 }
 
 impl<E: Encoder> DocumentMemory<E> {
@@ -198,43 +475,70 @@ impl<E: Encoder> DocumentMemory<E> {
             let v = checked_embedding(&mut self.encoder, self.dimension, text)?;
             self.vectors.insert(id, v);
         }
+        if let Some(index) = self.lexical.as_mut() {
+            let valid = index.document_count == self.docs.len()
+                && self.docs.get(&id).is_none_or(|old| index.remove(id, old))
+                && index.insert(id, text);
+            if !valid {
+                // Never retain an incomplete derived index. Rebuild from
+                // authoritative documents on the next lexical query.
+                self.lexical = None;
+            }
+        }
         self.docs.insert(id, text.to_string());
-        self.lexical = None;
         Ok(())
     }
 
     /// Remove document `id`; returns whether it was present.
     pub fn delete(&mut self, id: u64) -> bool {
         self.vectors.remove(&id);
-        let hit = self.docs.remove(&id).is_some();
-        if hit {
-            self.lexical = None;
+        if let Some(old) = self.docs.remove(&id) {
+            if let Some(index) = self.lexical.as_mut() {
+                if index.document_count.checked_sub(1) != Some(self.docs.len())
+                    || !index.remove(id, &old)
+                {
+                    self.lexical = None;
+                }
+            }
+            true
+        } else {
+            false
         }
-        hit
     }
 
-    fn lexical_index(&mut self) -> &Bm25Index {
+    fn lexical_index(&mut self) -> Result<&MutableBm25Index, DocumentRankError> {
+        if self
+            .lexical
+            .as_ref()
+            .is_some_and(|index| index.document_count != self.docs.len())
+        {
+            self.lexical = None;
+        }
         if self.lexical.is_none() {
-            let mut idx = Bm25Index::new(self.config.k1, self.config.b);
+            let mut idx = MutableBm25Index::new(self.config.k1, self.config.b);
             for (id, text) in &self.docs {
-                idx.add(*id, text);
+                if !idx.insert(*id, text) {
+                    return Err(DocumentRankError::LexicalIndexCapacity);
+                }
             }
             self.lexical = Some(idx);
         }
-        self.lexical.as_ref().expect("built above")
+        self.lexical
+            .as_ref()
+            .ok_or(DocumentRankError::LexicalIndexCapacity)
     }
 
-    fn lexical_rank(&mut self, query: &str, k: usize) -> Vec<Scored> {
+    fn lexical_rank(&mut self, query: &str, k: usize) -> Result<Vec<Scored>, DocumentRankError> {
         let prf = self.config.prf;
         let n_docs = self.docs.len();
         let first = self
-            .lexical_index()
+            .lexical_index()?
             .search(query, k.max(prf.map_or(0, |p| p.fb_docs)));
         let Some(p) = prf else {
-            return first.into_iter().take(k).collect();
+            return Ok(first.into_iter().take(k).collect());
         };
         if first.is_empty() || p.fb_docs == 0 || p.fb_terms == 0 {
-            return first.into_iter().take(k).collect();
+            return Ok(first.into_iter().take(k).collect());
         }
         // Relevance model: P(t|R) ∝ Σ_d P(t|d)·score(d) over the feedback docs.
         let fb: Vec<Scored> = first.iter().take(p.fb_docs).copied().collect();
@@ -255,7 +559,7 @@ impl<E: Encoder> DocumentMemory<E> {
             }
         }
         let max_df = (p.max_df_ratio * n_docs as f32).max(1.0) as usize;
-        let idx = self.lexical_index();
+        let idx = self.lexical_index()?;
         let mut cands: Vec<(String, f32)> = rm
             .into_iter()
             .filter(|(t, _)| idx.doc_freq(t) <= max_df)
@@ -281,7 +585,7 @@ impl<E: Encoder> DocumentMemory<E> {
                 .into_iter()
                 .map(|(t, w)| (t, (1.0 - p.orig_weight) * w / exp_sum)),
         );
-        self.lexical_index().search_weighted(&terms, k)
+        Ok(self.lexical_index()?.search_weighted(&terms, k))
     }
 
     fn dense_rank(&mut self, query: &str, k: usize) -> Result<Vec<Scored>, DocumentRankError> {
@@ -311,7 +615,7 @@ impl<E: Encoder> DocumentMemory<E> {
             return Ok(Vec::new());
         }
         match self.config.mode {
-            RankMode::Lexical => Ok(self.lexical_rank(query, k)),
+            RankMode::Lexical => self.lexical_rank(query, k),
             RankMode::Dense => self.dense_rank(query, k),
             RankMode::Fused { alpha, pool } => {
                 // At the endpoints, neither unused scores nor candidates may influence
@@ -320,13 +624,13 @@ impl<E: Encoder> DocumentMemory<E> {
                     return Err(DocumentRankError::InvalidFusionWeight);
                 }
                 if alpha == 0.0 {
-                    return Ok(self.lexical_rank(query, k));
+                    return self.lexical_rank(query, k);
                 }
                 if alpha == 1.0 {
                     return self.dense_rank(query, k);
                 }
                 let pool = pool.max(k);
-                let lex = minmax(&self.lexical_rank(query, pool));
+                let lex = minmax(&self.lexical_rank(query, pool)?);
                 let den = minmax(&self.dense_rank(query, pool)?);
                 let ids: BTreeSet<u64> = lex.keys().chain(den.keys()).copied().collect();
                 let mut fused: Vec<Scored> = ids
@@ -345,13 +649,15 @@ impl<E: Encoder> DocumentMemory<E> {
     }
 }
 
+fn compare_scored(a: &Scored, b: &Scored) -> std::cmp::Ordering {
+    b.score
+        .partial_cmp(&a.score)
+        .unwrap_or(core::cmp::Ordering::Equal)
+        .then(a.id.cmp(&b.id))
+}
+
 fn sort_scored(v: &mut [Scored]) {
-    v.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(core::cmp::Ordering::Equal)
-            .then(a.id.cmp(&b.id))
-    });
+    v.sort_by(compare_scored);
 }
 
 fn minmax(r: &[Scored]) -> BTreeMap<u64, f32> {
@@ -424,7 +730,7 @@ mod tests {
     #[test]
     fn lexical_matches_plain_bm25() {
         let c = corpus();
-        let mut b = Bm25Index::new(1.2, 0.75);
+        let mut b = crate::retrieval::Bm25Index::new(1.2, 0.75);
         for (i, d) in c.iter().enumerate() {
             b.add(i as u64, d);
         }
@@ -432,6 +738,156 @@ mod tests {
         assert_eq!(
             m.rank("tomato timeout", 10).unwrap(),
             b.search("tomato timeout", 10)
+        );
+    }
+
+    #[test]
+    fn lexical_and_fused_feedback_survive_incremental_mutation() {
+        let config_prf = PrfConfig {
+            fb_docs: 3,
+            fb_terms: 5,
+            orig_weight: 0.6,
+            max_df_ratio: 0.8,
+        };
+        let texts = corpus();
+        let states = [
+            (10, texts[0].as_str()),
+            (2, texts[1].as_str()),
+            (7, texts[2].as_str()),
+            (4, texts[3].as_str()),
+        ];
+        for mode in [
+            RankMode::Lexical,
+            RankMode::Fused {
+                alpha: 0.55,
+                pool: 8,
+            },
+        ] {
+            let config = DocRankConfig {
+                mode,
+                prf: Some(config_prf),
+                ..Default::default()
+            };
+            let mut active = DocumentMemory::new(CcosEncoder::fit(&texts, 64), config);
+            let mut live: BTreeMap<u64, &str> = BTreeMap::new();
+            for (id, text) in states {
+                active.upsert(id, text).unwrap();
+                live.insert(id, text);
+            }
+            // Build the mutable lexical cache before mutations.
+            active.rank("timeout tomato", 4).unwrap();
+            for (id, body) in [
+                (2, None),
+                (1, Some("tomato timeout basil")),
+                (10, Some("")),
+                (4, Some("socket retry tomato")),
+                (99, None),
+                (7, None),
+                (2, Some("network basil")),
+            ] {
+                if let Some(text) = body {
+                    active.upsert(id, text).unwrap();
+                    live.insert(id, text);
+                } else {
+                    assert_eq!(active.delete(id), live.remove(&id).is_some());
+                }
+                let mut fresh = DocumentMemory::new(CcosEncoder::fit(&texts, 64), config);
+                for (&id, &text) in &live {
+                    fresh.upsert(id, text).unwrap();
+                }
+                for q in ["timeout tomato", "basil soup", "network", "missing", ""] {
+                    for k in [1, 4, 10] {
+                        let exact = |scores: Vec<Scored>| {
+                            scores
+                                .into_iter()
+                                .map(|s| (s.id, s.score.to_bits()))
+                                .collect::<Vec<_>>()
+                        };
+                        assert_eq!(
+                            exact(active.rank(q, k).unwrap()),
+                            exact(fresh.rank(q, k).unwrap())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn affected_cache_inconsistency_rebuilds_from_authoritative_documents() {
+        for fault in 0..5 {
+            let mut active = mem(
+                RankMode::Lexical,
+                Some(PrfConfig {
+                    fb_docs: 2,
+                    fb_terms: 4,
+                    orig_weight: 0.6,
+                    max_df_ratio: 1.0,
+                }),
+            );
+            active.rank("timeout tomato", 10).unwrap();
+            let index = active.lexical.as_mut().unwrap();
+            match fault {
+                0 => {
+                    index.postings.remove("timeout");
+                }
+                1 => {
+                    index.postings.get_mut("timeout").unwrap()[0].1 += 1;
+                }
+                2 => {
+                    index.total_len = 0;
+                }
+                3 => {
+                    index.document_count = 0;
+                }
+                4 => {
+                    let p = index.postings.get_mut("timeout").unwrap();
+                    p.push((9, 1, 1));
+                }
+                _ => unreachable!(),
+            }
+            if fault == 4 {
+                active.upsert(9, "timeout").unwrap();
+            } else if fault == 1 {
+                assert!(active.delete(0));
+            } else {
+                active.upsert(0, "fresh pump pressure").unwrap();
+            }
+            assert!(active.lexical.is_none(), "fault {fault}");
+            let texts = corpus();
+            let mut fresh = DocumentMemory::new(CcosEncoder::fit(&texts, 64), active.config);
+            for (&id, text) in &active.docs {
+                fresh.upsert(id, text).unwrap();
+            }
+            for q in ["timeout tomato", "fresh pressure", "pump", "", "pasta"] {
+                assert_eq!(
+                    active
+                        .rank(q, 10)
+                        .unwrap()
+                        .iter()
+                        .map(|s| (s.id, s.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    fresh
+                        .rank(q, 10)
+                        .unwrap()
+                        .iter()
+                        .map(|s| (s.id, s.score.to_bits()))
+                        .collect::<Vec<_>>(),
+                    "fault {fault}, query {q}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn count_mismatch_without_mutation_discards_cache_before_ranking() {
+        let mut active = mem(RankMode::Lexical, None);
+        let expected = active.rank("timeout tomato", 10).unwrap();
+        active.lexical.as_mut().unwrap().document_count += 1;
+        assert_eq!(active.rank("timeout tomato", 10).unwrap(), expected);
+        assert_eq!(
+            active.lexical.as_ref().unwrap().document_count,
+            active.docs.len()
         );
     }
 

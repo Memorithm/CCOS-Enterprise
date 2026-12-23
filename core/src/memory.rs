@@ -1541,8 +1541,8 @@ impl MemoryGraph {
                         entry.spill = None;
                     }
                     // The content blob is now unreferenced by this entry; reclaim it
-                    // unless another cold entry shares it (content blob ⇒ cheap variant).
-                    self.release_content_blob_if_orphan(&hash);
+                    // unless another cold entry or deep husk shares it.
+                    self.release_blob_if_orphan(&hash);
                 }
                 None => return false,
             }
@@ -2098,6 +2098,7 @@ impl MemoryGraph {
         // de ce que ce store contiendra. En deçà du seuil on s'en passe : le
         // dictionnaire coûterait plus d'octets qu'il n'en ferait gagner.
         self.maybe_build_spill_dictionary(&candidates);
+        let mut retired = Vec::new();
         for (id, _) in candidates {
             if resident <= budget {
                 break;
@@ -2184,12 +2185,13 @@ impl MemoryGraph {
             }
             self.cold.remove(&id);
             if let Some(hash) = old_content_hash {
-                self.release_content_blob_if_orphan(&hash);
+                retired.push(hash);
             }
             // The full entry's resident cost is freed; the husk's is the store's
             // bounded footprint (counted in `cold_resident_bytes`), not per-entry.
             resident = resident.saturating_sub(before);
         }
+        self.release_blobs_if_orphans(&retired);
     }
 
     /// Set the COLD **compaction budget** (slice 4) — the deepest tier. With
@@ -2248,42 +2250,50 @@ impl MemoryGraph {
     /// the file is deleted only once its last referent is gone. A no-op without an
     /// attached store. This is the GC that keeps the spill store from leaking
     /// orphaned blobs when a spilled node is re-ingested, removed, or compacted.
-    /// Reclaim a spilled **content** blob iff no resident COLD full entry references
-    /// it. A content hash is never a deep-husk *body* hash (different byte strings ⇒
-    /// different SHA-256), so this deliberately skips the husk scan that
-    /// [`release_blob_if_orphan`](Self::release_blob_if_orphan) does — keeping the
-    /// deep-spill and compaction loops, which release content blobs, off the `O(N)`
-    /// deep-tier sweep (otherwise deep-spilling N entries is `O(N²)` disk).
-    fn release_content_blob_if_orphan(&self, hash: &[u8; 32]) {
-        let Some(cfg) = self.spill.as_ref() else {
-            return;
-        };
-        let referenced = self
-            .cold
-            .values()
-            .any(|c| c.spill.as_ref().is_some_and(|s| s.hash == *hash));
-        if !referenced {
-            cfg.store.remove(hash);
-        }
+    /// Reclaim a blob only after all reference information is known and the
+    /// husk index has been flushed. Body and content blobs share one namespace:
+    /// the identical bytes may be referenced in either role. Any incomplete
+    /// scan or failed flush conservatively postpones reclamation.
+    fn release_blob_if_orphan(&mut self, hash: &[u8; 32]) {
+        self.release_blobs_if_orphans(std::slice::from_ref(hash));
     }
 
-    fn release_blob_if_orphan(&self, hash: &[u8; 32]) {
-        let Some(cfg) = self.spill.as_ref() else {
+    /// Check references to a whole batch in one pass rather than scanning the
+    /// on-disk index separately for every replaced content blob.
+    fn release_blobs_if_orphans(&mut self, hashes: &[[u8; 32]]) {
+        if hashes.is_empty() || self.spill.is_none() {
+            return;
+        }
+        let mut unreferenced: BTreeSet<_> = hashes.iter().copied().collect();
+        for entry in self.cold.values() {
+            if let Some(spill) = &entry.spill {
+                unreferenced.remove(&spill.hash);
+            }
+        }
+        if unreferenced.is_empty() {
+            return;
+        }
+        let Some(husks) = self.husk_store.as_mut() else {
             return;
         };
-        let referenced_by_full = self
-            .cold
-            .values()
-            .any(|c| c.spill.as_ref().is_some_and(|s| s.hash == *hash));
-        // Lever 2: husks are on disk, so this scans the index — correct but O(N) per
-        // release. Only body-blob releases (page-in, removal) hit it; content-blob
-        // releases use the cheaper variant above.
-        let referenced_by_husk = self
-            .deep_entries()
-            .iter()
-            .any(|(_, h)| h.body.hash == *hash);
-        if !referenced_by_full && !referenced_by_husk {
-            cfg.store.remove(hash);
+        // A still-buffered husk update or deletion is not durable evidence
+        // that it is safe to remove a blob.
+        if husks.flush().is_err() {
+            return;
+        }
+        let Ok(entries) = husks.live_entries() else {
+            return;
+        };
+        for (_, bytes) in entries {
+            let Ok(husk) = serde_json::from_slice::<DeepHusk>(&bytes) else {
+                return;
+            };
+            unreferenced.remove(&husk.body.hash);
+        }
+        if let Some(cfg) = self.spill.as_ref() {
+            for hash in unreferenced {
+                cfg.store.remove(&hash);
+            }
         }
     }
 
@@ -2303,7 +2313,7 @@ impl MemoryGraph {
                 });
             }
             if let Some(s) = old.spill {
-                self.release_content_blob_if_orphan(&s.hash);
+                self.release_blob_if_orphan(&s.hash);
             }
         }
         if let Some(husk) = self.deep_get(id) {
@@ -2346,6 +2356,7 @@ impl MemoryGraph {
         // de ce que ce store contiendra. En deçà du seuil on s'en passe : le
         // dictionnaire coûterait plus d'octets qu'il n'en ferait gagner.
         self.maybe_build_spill_dictionary(&candidates);
+        let mut retired = Vec::new();
         for (id, _) in candidates {
             if total <= budget {
                 break;
@@ -2383,10 +2394,11 @@ impl MemoryGraph {
             }
             // The original (content) blob may now be orphaned — reclaim it if so.
             if let Some(h) = old_hash {
-                self.release_content_blob_if_orphan(&h);
+                retired.push(h);
             }
             total = total.saturating_sub(old_len).saturating_add(new_len);
         }
+        self.release_blobs_if_orphans(&retired);
     }
 
     /// Remove any edge whose endpoints are no longer present in the graph and
@@ -7361,6 +7373,114 @@ mod tests {
             g.cold_resident_bytes()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cold_gc_retains_shared_body_and_reclaims_only_unreferenced_blobs() {
+        let dir = spill_temp_dir("gc-shared-roles");
+        let mut g = cold_region(&dir);
+        g.set_cold_resident_budget(Some(0));
+        let id = NodeId("b".into());
+        let hash = g.deep_get(&id).unwrap().body.hash;
+        let content = g.spill.as_ref().unwrap().store.get(&hash).unwrap();
+        let same_bytes = g.spill.as_ref().unwrap().store.put(&content, None).unwrap();
+        assert_eq!(hash, same_bytes);
+        let orphan = g
+            .spill
+            .as_ref()
+            .unwrap()
+            .store
+            .put("separate fixture", None)
+            .unwrap();
+        g.release_blobs_if_orphans(&[hash, orphan, orphan]);
+        let store = &g.spill.as_ref().unwrap().store;
+        assert_eq!(store.get(&hash).as_deref(), Some(content.as_str()));
+        assert!(store.get(&orphan).is_none());
+        g.max_in_memory_nodes = 100;
+        assert!(g.page_in(&id));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cold_gc_defers_reclamation_if_reference_scan_is_incomplete() {
+        let dir = spill_temp_dir("gc-unknown-reference");
+        let mut g = cold_region(&dir);
+        g.set_cold_resident_budget(Some(0));
+        let orphan = g
+            .spill
+            .as_ref()
+            .unwrap()
+            .store
+            .put("retain until scan is complete", None)
+            .unwrap();
+        g.husk_store
+            .as_mut()
+            .unwrap()
+            .put("invalid-fixture", b"invalid JSON".to_vec())
+            .unwrap();
+        g.release_blob_if_orphan(&orphan);
+        assert!(g.spill.as_ref().unwrap().store.get(&orphan).is_some());
+        g.husk_store
+            .as_mut()
+            .unwrap()
+            .delete("invalid-fixture")
+            .unwrap();
+        g.release_blob_if_orphan(&orphan);
+        assert!(g.spill.as_ref().unwrap().store.get(&orphan).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cold_gc_defers_reclamation_on_husk_io_failure() {
+        let dir = spill_temp_dir("gc-husk-io");
+        let mut g = cold_region(&dir);
+        g.set_cold_resident_budget(Some(0));
+        g.flush_cold_tier().unwrap();
+        let body = g.deep_get(&NodeId("b".into())).unwrap().body.hash;
+        let orphan = g
+            .spill
+            .as_ref()
+            .unwrap()
+            .store
+            .put("gc I/O fixture", None)
+            .unwrap();
+
+        // Keep the entire fixture index intact but temporarily make its path
+        // unreadable, first during a reference scan and then during a flush.
+        let mut husk_dir = dir.clone().into_os_string();
+        husk_dir.push(".husks");
+        let husk_dir = PathBuf::from(husk_dir);
+        let parked = husk_dir.with_extension("parked");
+        std::fs::rename(&husk_dir, &parked).unwrap();
+        std::fs::write(&husk_dir, b"fixture file").unwrap();
+        g.release_blobs_if_orphans(&[body, orphan]);
+        assert!(g.spill.as_ref().unwrap().store.get(&orphan).is_some());
+        // This puts a valid update in the memtable; its flush cannot succeed
+        // while the synthetic index directory is unavailable.
+        let payload = serde_json::to_vec(&DeepHusk {
+            body: SpillRef { hash: body, len: 1 },
+            adj: Box::default(),
+        })
+        .unwrap();
+        g.husk_store
+            .as_mut()
+            .unwrap()
+            .put("fixture-alias", payload)
+            .unwrap();
+        g.release_blobs_if_orphans(&[body, orphan]);
+        assert!(g.spill.as_ref().unwrap().store.get(&orphan).is_some());
+        std::fs::remove_file(&husk_dir).unwrap();
+        std::fs::rename(&parked, &husk_dir).unwrap();
+        g.husk_store
+            .as_mut()
+            .unwrap()
+            .delete("fixture-alias")
+            .unwrap();
+        g.release_blobs_if_orphans(&[body, orphan]);
+        assert!(g.spill.as_ref().unwrap().store.get(&body).is_some());
+        assert!(g.spill.as_ref().unwrap().store.get(&orphan).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&husk_dir).ok();
     }
 
     #[test]

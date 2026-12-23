@@ -27,7 +27,7 @@
 //! Replay caveat (same quarantine stance as `neural-embed`): outputs are deterministic on a given
 //! machine and build, but bit-exactness across CPUs / BLAS kernels is not promised.
 
-use ccos_core::retrieval::Encoder;
+use ccos_core::retrieval::{Encoder, EncodingError};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -481,7 +481,13 @@ impl BertSentenceEncoder {
     fn embed_one(&self, text: &str) -> Result<Vec<f32>, DenseEncoderError> {
         let ids = self.tokenizer.encode(text);
         let mut v = self.embed_packed(std::slice::from_ref(&ids), 1)?;
-        Ok(v.pop().unwrap_or_else(|| vec![0.0; self.dim]))
+        if v.len() != 1 {
+            return Err(DenseEncoderError(
+                "encoder returned an invalid single-result count".into(),
+            ));
+        }
+        v.pop()
+            .ok_or_else(|| DenseEncoderError("missing single result".into()))
     }
 
     /// Forward several token sequences at once, **without padding**: the rows of all sequences
@@ -632,19 +638,19 @@ impl BertSentenceEncoder {
         }
     }
 
-    /// CUDA batch path: pack up to [`CUDA_BATCH_ENV`] texts per forward pass (see
-    /// [`Self::embed_packed`]). Any CUDA failure panics (no CPU fallback, no zero vectors).
-    fn encode_batch_cuda(&self, texts: &[String]) -> Vec<Vec<f32>> {
+    /// CUDA batch path: pack inputs without CPU fallback.
+    fn try_encode_batch_cuda(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EncodingError> {
         let per = cuda_batch_size();
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(per) {
             let seqs: Vec<Vec<u32>> = chunk.iter().map(|t| self.tokenizer.encode(t)).collect();
-            match self.embed_packed(&seqs, self.threads) {
-                Ok(v) => out.extend(v),
-                Err(e) => panic!("ccos-dense-encoder cuda backend failed: {e}"),
-            }
+            let vectors = self
+                .embed_packed(&seqs, self.threads)
+                .map_err(|_| EncodingError::BackendFailure)?;
+            validate_batch(&vectors, chunk.len(), self.dim)?;
+            out.extend(vectors);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -706,15 +712,70 @@ fn par_rows2<F: Fn(&mut [f32], &[f32]) + Sync>(
     });
 }
 
-impl BertSentenceEncoder {
-    /// CPU: errors become a zero vector (historic contract). CUDA: errors panic.
-    fn embed_one_checked(&self, text: &str) -> Vec<f32> {
-        match self.embed_one(text) {
-            Ok(v) => v,
-            Err(e) if self.cuda.is_some() => panic!("ccos-dense-encoder cuda backend failed: {e}"),
-            Err(_) => vec![0.0; self.dim],
-        }
+fn validate_batch(
+    vectors: &[Vec<f32>],
+    expected_len: usize,
+    dim: usize,
+) -> Result<(), EncodingError> {
+    if vectors.len() != expected_len {
+        return Err(EncodingError::BatchCardinality {
+            expected: expected_len,
+            actual: vectors.len(),
+        });
     }
+    if vectors
+        .iter()
+        .any(|vector| vector.len() != dim || vector.iter().any(|value| !value.is_finite()))
+    {
+        return Err(EncodingError::InvalidEmbedding);
+    }
+    Ok(())
+}
+
+// Collect all workers in input order, including after a failure. No partial batch escapes.
+fn parallel_checked_batch<F>(
+    texts: &[String],
+    threads: usize,
+    encode: &F,
+) -> Result<Vec<Vec<f32>>, EncodingError>
+where
+    F: Fn(&str) -> Result<Vec<f32>, EncodingError> + Sync,
+{
+    let per = texts.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut first_error = None;
+        for chunk in texts.chunks(per) {
+            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                chunk
+                    .iter()
+                    .map(|text| encode(text))
+                    .collect::<Result<Vec<_>, _>>()
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    first_error = Some(EncodingError::BackendFailure);
+                    break;
+                }
+            }
+        }
+        let mut output = Vec::with_capacity(texts.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(vectors)) => output.extend(vectors),
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert(EncodingError::WorkerPanicked);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(output),
+        }
+    })
 }
 
 /// Mean pooling over all rows of `h` (`[n, d]`, no padding present) followed by L2 normalisation.
@@ -738,37 +799,37 @@ impl Encoder for BertSentenceEncoder {
         self.dim
     }
 
+    /// Compatibility method for infallible callers. Real backend errors are not zero vectors.
     fn encode(&mut self, text: &str) -> Vec<f32> {
-        self.embed_one_checked(text)
+        self.try_encode(text).expect("dense encoder failed")
     }
 
-    /// Parallel over texts (scoped threads); output order equals input order and each vector is
-    /// computed independently, so results do not depend on the thread count. A failing text yields
-    /// a zero vector (never panics).
-    ///
-    /// CUDA backend: texts are packed [`CUDA_BATCH_ENV`] at a time so each linear layer is one
-    /// GEMM per pack; a CUDA failure panics (no CPU fallback, no silent zero vectors).
     fn encode_batch(&mut self, texts: &[String]) -> Vec<Vec<f32>> {
-        if self.cuda.is_some() {
-            return self.encode_batch_cuda(texts);
-        }
-        let this: &Self = self;
-        let per = texts.len().div_ceil(this.threads.max(1)).max(1);
-        std::thread::scope(|s| {
-            let hs: Vec<_> = texts
-                .chunks(per)
-                .map(|c| {
-                    s.spawn(move || {
-                        c.iter()
-                            .map(|t| this.embed_one(t).unwrap_or_else(|_| vec![0.0; this.dim]))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            hs.into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
-        })
+        self.try_encode_batch(texts)
+            .expect("dense encoder batch failed")
+    }
+
+    fn try_encode(&mut self, text: &str) -> Result<Vec<f32>, EncodingError> {
+        let vector = self
+            .embed_one(text)
+            .map_err(|_| EncodingError::BackendFailure)?;
+        validate_batch(std::slice::from_ref(&vector), 1, self.dim)?;
+        Ok(vector)
+    }
+
+    /// The checked CPU and CUDA paths keep input order and never return a partial batch.
+    fn try_encode_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, EncodingError> {
+        let output = if self.cuda.is_some() {
+            self.try_encode_batch_cuda(texts)?
+        } else {
+            let this: &Self = self;
+            parallel_checked_batch(texts, this.threads, &|text| {
+                this.embed_one(text)
+                    .map_err(|_| EncodingError::BackendFailure)
+            })?
+        };
+        validate_batch(&output, texts.len(), self.dim)?;
+        Ok(output)
     }
 }
 
@@ -813,14 +874,25 @@ impl<E: Encoder> Encoder for CachedEncoder<E> {
     }
 
     fn encode(&mut self, text: &str) -> Vec<f32> {
-        self.encode_batch(&[text.to_string()])
-            .pop()
-            .unwrap_or_default()
+        self.try_encode(text).expect("cached encoder failed")
     }
 
     fn encode_batch(&mut self, texts: &[String]) -> Vec<Vec<f32>> {
+        self.try_encode_batch(texts)
+            .expect("cached encoder batch failed")
+    }
+
+    fn try_encode(&mut self, text: &str) -> Result<Vec<f32>, EncodingError> {
+        let mut vectors = self.try_encode_batch(&[text.to_string()])?;
+        vectors.pop().ok_or(EncodingError::BatchCardinality {
+            expected: 1,
+            actual: 0,
+        })
+    }
+
+    fn try_encode_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, EncodingError> {
         let missing: Vec<String> = {
-            let c = self.cache.lock().expect("cache poisoned");
+            let c = self.cache.lock().map_err(|_| EncodingError::Poisoned)?;
             let mut seen = std::collections::HashSet::new();
             texts
                 .iter()
@@ -829,18 +901,23 @@ impl<E: Encoder> Encoder for CachedEncoder<E> {
                 .collect()
         };
         if !missing.is_empty() {
-            let vecs = self
+            let vectors = self
                 .inner
                 .lock()
-                .expect("encoder poisoned")
-                .encode_batch(&missing);
-            let mut c = self.cache.lock().expect("cache poisoned");
-            for (t, v) in missing.into_iter().zip(vecs) {
-                c.insert(t, v);
+                .map_err(|_| EncodingError::Poisoned)?
+                .try_encode_batch(&missing)?;
+            // Validate every vector/cardinality before writing even the first cache entry.
+            validate_batch(&vectors, missing.len(), self.dim)?;
+            let mut c = self.cache.lock().map_err(|_| EncodingError::Poisoned)?;
+            for (text, vector) in missing.into_iter().zip(vectors) {
+                c.insert(text, vector);
             }
         }
-        let c = self.cache.lock().expect("cache poisoned");
-        texts.iter().map(|t| c[t].clone()).collect()
+        let c = self.cache.lock().map_err(|_| EncodingError::Poisoned)?;
+        texts
+            .iter()
+            .map(|t| c.get(t).cloned().ok_or(EncodingError::InvalidEmbedding))
+            .collect()
     }
 }
 
@@ -892,6 +969,85 @@ mod tests {
         assert_eq!(x[2], vec![1.0, 1.0]);
         assert_eq!(a.inner.lock().unwrap().0, 2);
         assert_eq!(a.cached(), 2);
+    }
+
+    struct FailingBatch;
+
+    impl Encoder for FailingBatch {
+        fn embedding_dim(&self) -> usize {
+            2
+        }
+        fn encode(&mut self, _text: &str) -> Vec<f32> {
+            panic!("checked caller must not use legacy encode");
+        }
+        fn try_encode_batch(&mut self, texts: &[String]) -> Result<Vec<Vec<f32>>, EncodingError> {
+            if texts.iter().any(|text| text == "backend") {
+                return Err(EncodingError::BackendFailure);
+            }
+            if texts.iter().any(|text| text == "short") {
+                return Ok(vec![]);
+            }
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    if text == "nan" {
+                        vec![f32::NAN, 1.0]
+                    } else if text == "dim" {
+                        vec![1.0]
+                    } else {
+                        vec![1.0, 0.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn checked_cache_rejects_whole_bad_batch_and_can_retry() {
+        let mut cache = CachedEncoder::new(FailingBatch);
+        assert!(cache.try_encode("existing").is_ok());
+        let mut clone = cache.clone();
+        let baseline = cache.cached();
+        for (bad, expected) in [
+            ("backend", EncodingError::BackendFailure),
+            (
+                "short",
+                EncodingError::BatchCardinality {
+                    expected: 2,
+                    actual: 0,
+                },
+            ),
+            ("nan", EncodingError::InvalidEmbedding),
+            ("dim", EncodingError::InvalidEmbedding),
+        ] {
+            let result = clone.try_encode_batch(&["new".into(), bad.into()]);
+            assert_eq!(result, Err(expected));
+            assert_eq!(cache.cached(), baseline);
+            assert_eq!(clone.cached(), baseline);
+        }
+        assert_eq!(cache.try_encode("new"), Ok(vec![1.0, 0.0]));
+        assert_eq!(clone.cached(), baseline + 1);
+    }
+
+    #[test]
+    fn checked_workers_preserve_order_and_refuse_partial_results() {
+        let inputs = vec!["a".into(), "bb".into(), "ccc".into()];
+        let order =
+            parallel_checked_batch(&inputs, 3, &|text| Ok(vec![text.len() as f32])).unwrap();
+        assert_eq!(order, vec![vec![1.0], vec![2.0], vec![3.0]]);
+        let error = parallel_checked_batch(&inputs, 3, &|text| {
+            if text == "bb" {
+                Err(EncodingError::BackendFailure)
+            } else {
+                Ok(vec![1.0])
+            }
+        });
+        assert_eq!(error, Err(EncodingError::BackendFailure));
+        let panic = parallel_checked_batch(&inputs, 3, &|text| {
+            assert_ne!(text, "bb", "injected test failure");
+            Ok(vec![1.0])
+        });
+        assert_eq!(panic, Err(EncodingError::WorkerPanicked));
     }
 
     /// Oracle test against `sentence-transformers` (max_seq_length = 256, mean pooling, normalised)

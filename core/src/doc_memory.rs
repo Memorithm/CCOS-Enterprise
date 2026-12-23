@@ -18,7 +18,7 @@
 //! so corpus statistics never include removed text). No governance (tenant, ACL, lineage) is applied
 //! here; callers must filter the corpus they insert.
 
-use crate::retrieval::{bm25_tokenize, vector, Bm25Index, Encoder, Scored};
+use crate::retrieval::{bm25_tokenize, vector, Bm25Index, Encoder, EncodingError, Scored};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// RM3-style pseudo-relevance feedback for the lexical path.
@@ -79,6 +79,7 @@ impl Default for DocRankConfig {
 /// A document encoder returned an invalid embedding or scoring configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentRankError {
+    Encoding(EncodingError),
     EmptyDimension,
     DimensionMismatch { expected: usize, actual: usize },
     NonFiniteEmbedding,
@@ -88,6 +89,7 @@ pub enum DocumentRankError {
 impl std::fmt::Display for DocumentRankError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Encoding(error) => write!(f, "{error}"),
             Self::EmptyDimension => f.write_str("dense embedding dimension must be positive"),
             Self::DimensionMismatch { expected, actual } => {
                 write!(f, "embedding dimension {actual} does not match {expected}")
@@ -108,7 +110,9 @@ fn checked_embedding<E: Encoder>(
     if dimension == 0 {
         return Err(DocumentRankError::EmptyDimension);
     }
-    let raw = encoder.encode(text);
+    let raw = encoder
+        .try_encode(text)
+        .map_err(DocumentRankError::Encoding)?;
     if raw.len() != dimension {
         return Err(DocumentRankError::DimensionMismatch {
             expected: dimension,
@@ -604,6 +608,43 @@ mod tests {
                 assert_eq!(m.rank("valid", 10).unwrap(), baseline);
             }
         }
+    }
+
+    struct FallibleEncoder;
+
+    impl Encoder for FallibleEncoder {
+        fn embedding_dim(&self) -> usize {
+            2
+        }
+        fn encode(&mut self, _text: &str) -> Vec<f32> {
+            panic!("checked call must not use the legacy method");
+        }
+        fn try_encode(&mut self, text: &str) -> Result<Vec<f32>, EncodingError> {
+            if text == "unavailable" {
+                Err(EncodingError::BackendFailure)
+            } else {
+                Ok(vec![1.0, 0.0])
+            }
+        }
+    }
+
+    #[test]
+    fn backend_error_remains_distinct_from_zero_and_preserves_index() {
+        let mut m = DocumentMemory::new(
+            FallibleEncoder,
+            DocRankConfig {
+                mode: RankMode::Dense,
+                ..Default::default()
+            },
+        );
+        m.upsert(1, "valid").unwrap();
+        let baseline = m.rank("valid", 10).unwrap();
+        let error = DocumentRankError::Encoding(EncodingError::BackendFailure);
+        assert_eq!(m.upsert(1, "unavailable"), Err(error.clone()));
+        assert_eq!(m.upsert(2, "unavailable"), Err(error.clone()));
+        assert_eq!(m.rank("unavailable", 10), Err(error));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.rank("valid", 10).unwrap(), baseline);
     }
 
     #[test]

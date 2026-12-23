@@ -70,6 +70,21 @@ jobs:
         run: |
           cargo +"$TOOLCHAIN" build --release --locked -p ccos-enterprise-mcp --example governed_memory_bench
           python3 scripts/bench-governed-memory.py --sizes 32 --tenants 1,4 --samples 10 --repetitions 1 --output "$RUNNER_TEMP/a09-smoke.json"
+      - name: E4 real served QPage paired and restart evidence (synthetic only)
+        env:
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          cargo +"$TOOLCHAIN" test -p ccos-enterprise-mcp --test governed_document_recall_stdio --locked e4_paired_qpage_stdio_population_and_restart -- --exact --nocapture | tee "$RUNNER_TEMP/e4-stdio.log"
+          test "$(grep -c '^E4_QPAGE_STDIO_SYNTHETIC ' "$RUNNER_TEMP/e4-stdio.log")" = 1
+          sed -n 's/^E4_QPAGE_STDIO_SYNTHETIC //p' "$RUNNER_TEMP/e4-stdio.log" > "$RUNNER_TEMP/e4-stdio.json"
+          python3 -m json.tool "$RUNNER_TEMP/e4-stdio.json" >/dev/null
+      - name: Preserve paired QPage stdio evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: e4-qpage-stdio-${{ matrix.toolchain }}
+          path: ${{ runner.temp }}/e4-stdio.json
+          if-no-files-found: error
       - name: Preserve benchmark smoke evidence
         if: always()
         uses: actions/upload-artifact@v4

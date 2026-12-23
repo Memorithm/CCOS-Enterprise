@@ -23,6 +23,7 @@ MAX_FILE = 64 * 1024 * 1024
 MAX_REQUESTS = 100_000
 MAX_REPETITIONS = 100
 MAX_RESPONSE = 64 * 1024 * 1024
+MAX_ATTEMPTS = 100_000
 
 
 class BenchError(RuntimeError):
@@ -98,18 +99,74 @@ def rss_kib(pid: int) -> tuple[int | None, int | None]:
         return None, None
 
 
-def read_line_with_timeout(process: subprocess.Popen, timeout: float) -> bytes:
-    assert process.stdout is not None
-    selector = selectors.DefaultSelector()
-    try:
-        selector.register(process.stdout, selectors.EVENT_READ)
-        require(selector.select(timeout), "server response timeout")
-        line = process.stdout.readline(MAX_RESPONSE + 1)
-    finally:
-        selector.close()
-    require(line, "server closed stdout before response")
-    require(len(line) <= MAX_RESPONSE, "server response exceeds 64 MiB")
-    return line
+def exchange(process: subprocess.Popen, encoded: bytes, timeout: float) -> bytes:
+    """One read/write transaction, with a deadline for the entire frame.
+
+    Waiting for a readable FD once does not bound readline: a child can
+    produce one byte and then stop. Likewise a pipe write can block before
+    reading begins. No protocol notifications or pipelining are supported.
+    """
+    assert process.stdin is not None and process.stdout is not None
+    deadline = time.monotonic() + timeout
+    request_fd, response_fd = process.stdin.fileno(), process.stdout.fileno()
+    os.set_blocking(request_fd, False)
+    os.set_blocking(response_fd, False)
+    with selectors.DefaultSelector() as selector:
+        selector.register(request_fd, selectors.EVENT_WRITE)
+        sent = 0
+        while sent < len(encoded):
+            remaining = deadline - time.monotonic()
+            require(remaining > 0 and selector.select(remaining), "request write timeout")
+            try:
+                n = os.write(request_fd, memoryview(encoded)[sent:])
+            except BlockingIOError:
+                continue
+            require(n > 0, "server closed stdin before complete request")
+            sent += n
+        selector.unregister(request_fd)
+        selector.register(response_fd, selectors.EVENT_READ)
+        response = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0 and selector.select(remaining), "server response timeout")
+            try:
+                chunk = os.read(response_fd, min(65536, MAX_RESPONSE + 1 - len(response)))
+            except BlockingIOError:
+                continue
+            require(chunk, "server closed stdout before complete response")
+            response.extend(chunk)
+            require(len(response) <= MAX_RESPONSE, "server response exceeds 64 MiB")
+            end = chunk.find(b"\n")
+            if end >= 0:
+                require(end == len(chunk) - 1, "unexpected extra stdout after response frame")
+                return bytes(response)
+
+
+def response_result(line: bytes, request_id: object) -> tuple[str, object]:
+    def reject_constant(value):
+        raise BenchError(f"non-finite JSON constant {value}")
+
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate JSON object key")
+            result[key] = value
+        return result
+
+    response = json.loads(line, parse_constant=reject_constant, object_pairs_hook=unique_keys)
+    require(isinstance(response, dict), "server response must be JSON object")
+    require(response.get("jsonrpc") == "2.0", "invalid JSON-RPC version")
+    require("id" in response and type(response["id"]) is type(request_id)
+            and response["id"] == request_id, "JSON-RPC response id mismatch")
+    require(("error" in response) != ("result" in response), "JSON-RPC response lacks unique result/error")
+    if "error" in response:
+        return "jsonrpc_error", response["error"]
+    result = response["result"]
+    if isinstance(result, dict) and "isError" in result:
+        require(type(result["isError"]) is bool, "invalid MCP isError flag")
+        if result["isError"]:
+            return "mcp_error", result
+    return "ok", result
 
 
 def stop_process(process: subprocess.Popen) -> int:
@@ -132,7 +189,11 @@ def stop_process(process: subprocess.Popen) -> int:
 def run_benchmark(command: list[str], requests, repetitions: int, timeout: float) -> dict:
     require(1 <= repetitions <= MAX_REPETITIONS, "invalid repetitions")
     require(0 < timeout <= 300, "invalid response timeout")
+    require(0 < len(requests) * repetitions <= MAX_ATTEMPTS, "total request attempt ceiling exceeded")
     samples = []
+    attempt_samples = []
+    first_request_samples = []
+    later_request_samples = []
     repetition_rows = []
     failures = []
     max_rss = 0
@@ -152,25 +213,36 @@ def run_benchmark(command: list[str], requests, repetitions: int, timeout: float
             )
             first_response_ms = None
             completed = 0
+            attempted = 0
+            output_receipts = []
             try:
                 assert process.stdin is not None
                 for request_id, encoded in requests:
                     started = time.perf_counter_ns()
-                    process.stdin.write(encoded)
-                    process.stdin.flush()
+                    attempted += 1
+                    successful = False
                     try:
-                        line = read_line_with_timeout(process, timeout)
-                        response = json.loads(line)
-                        require(isinstance(response, dict), "server response must be JSON object")
-                        require(response.get("id") == request_id, "JSON-RPC response id mismatch")
-                        if "error" in response:
+                        line = exchange(process, encoded, timeout)
+                        status, result = response_result(line, request_id)
+                        if status != "ok":
                             failures.append({
                                 "repetition": repetition,
                                 "request_id": request_id,
-                                "kind": "jsonrpc_error",
+                                "kind": status,
                             })
-                        completed += 1
-                    except (BenchError, json.JSONDecodeError, OSError) as exc:
+                        # Store digests and byte lengths rather than private
+                        # result bodies, source text or evidence identifiers.
+                        canonical = json.dumps(result, ensure_ascii=False,
+                                               sort_keys=True, separators=(",", ":"),
+                                               allow_nan=False).encode()
+                        output_receipts.append({"request_id": request_id, "status": status,
+                                                "result_canonical_sha256": sha256(canonical),
+                                                "result_canonical_bytes": len(canonical),
+                                                "response_frame_bytes": len(line)})
+                        if status == "ok":
+                            successful = True
+                            completed += 1
+                    except (BenchError, ValueError, UnicodeError, OSError) as exc:
                         failures.append({
                             "repetition": repetition,
                             "request_id": request_id,
@@ -179,8 +251,11 @@ def run_benchmark(command: list[str], requests, repetitions: int, timeout: float
                         break
                     finally:
                         elapsed = time.perf_counter_ns() - started
-                        samples.append(elapsed)
-                        if first_response_ms is None:
+                        attempt_samples.append(elapsed)
+                        if successful:
+                            samples.append(elapsed)
+                            (first_request_samples if attempted == 1 else later_request_samples).append(elapsed)
+                        if successful and first_response_ms is None:
                             first_response_ms = (time.perf_counter_ns() - spawn_start) / 1_000_000
                         rss, hwm = rss_kib(process.pid)
                         if rss is not None:
@@ -190,10 +265,17 @@ def run_benchmark(command: list[str], requests, repetitions: int, timeout: float
             finally:
                 exit_code = stop_process(process)
                 stderr_file.seek(0)
-                stderr_digest = sha256(stderr_file.read())
+                stderr_hash = hashlib.sha256()
+                for block in iter(lambda: stderr_file.read(65536), b""):
+                    stderr_hash.update(block)
+                stderr_digest = "sha256:" + stderr_hash.hexdigest()
+            if exit_code != 0:
+                failures.append({"repetition": repetition, "kind": "child_exit", "exit_code": exit_code})
             repetition_rows.append({
                 "repetition": repetition,
                 "completed": completed,
+                "attempted": attempted,
+                "output_receipts": output_receipts,
                 "process_start_to_first_response_ms": first_response_ms,
                 "exit_code": exit_code,
                 "stderr_sha256": stderr_digest,
@@ -201,13 +283,19 @@ def run_benchmark(command: list[str], requests, repetitions: int, timeout: float
 
     wall_ns = time.perf_counter_ns() - total_start
     return {
-        "schema_version": 1,
-        "scope": "stdio_process_and_jsonrpc_framing_only",
+        "schema_version": 2,
+        "scope": "stdio_process_and_jsonrpc_framing_only_success_separated",
         "samples": len(samples),
         "latency_ns": samples,
+        "attempt_samples": len(attempt_samples),
+        "attempt_latency_ns": attempt_samples,
         "p50_ns": percentile(samples, 50),
         "p95_ns": percentile(samples, 95),
         "p99_ns": percentile(samples, 99),
+        "first_request_latency_ns": first_request_samples,
+        "later_request_latency_ns": later_request_samples,
+        "first_request_p95_ns": percentile(first_request_samples, 95),
+        "later_request_p95_ns": percentile(later_request_samples, 95),
         "wall_seconds": wall_ns / 1_000_000_000,
         "throughput_requests_per_second": (sum(r["completed"] for r in repetition_rows) / (wall_ns / 1_000_000_000)) if wall_ns else None,
         "max_vm_rss_kib": max_rss or None,

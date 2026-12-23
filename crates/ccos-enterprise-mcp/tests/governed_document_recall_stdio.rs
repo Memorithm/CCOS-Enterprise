@@ -1044,3 +1044,210 @@ fn operator_provisioned_cost_bounded_route_is_opt_in_and_preserves_verified_outp
     assert_eq!(restored["result"], result["result"]);
     restarted.stop();
 }
+
+/// Measures the real served CCOS route on a bounded synthetic population.
+/// No generator, tokenizer, physical SSD, or real retrieval superiority claim.
+#[test]
+fn e4_paired_qpage_stdio_population_and_restart() {
+    use std::time::Instant;
+    const COUNT: usize = 1024;
+    const CAP: usize = 8192;
+    const TOOL: &str = "memory.document_recall_cost_bounded";
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let state = root.0.join("server");
+    let mut graph = MemoryLineageGraph::new();
+    let mut trust = BTreeMap::new();
+    let mut population = Vec::new();
+    for i in 0..COUNT {
+        let asset = id(&format!("asset-{i:04}"));
+        graph
+            .register(
+                MemoryAssetDescriptor::new(
+                    asset.clone(),
+                    MemorySpace::Tenant,
+                    MemoryStratum::Evidence,
+                    MemoryLineage::root([MemoryEvidenceRef::new(format!(
+                        "audit:synthetic-{i:04}"
+                    ))
+                    .unwrap()])
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let verified = i % 8 != 0;
+        let validation = if verified {
+            MemoryValidationState::Verified
+        } else {
+            MemoryValidationState::Quarantined
+        };
+        trust.insert(
+            asset.clone(),
+            MemoryTrustMetadata::new(
+                validation,
+                1,
+                1,
+                u32::from(!verified),
+                [format!("proof:synthetic-{i:04}")],
+            )
+            .unwrap(),
+        );
+        let group = i / 128;
+        let payload = format!(
+            "sector{group:02} fictional maintenance observation {i:04}: {}",
+            "diagnostic observation / mesure contrôlée \"A\". ".repeat(4 + i % 17)
+        );
+        population.push(RecoveryRecord {
+            asset_id: asset,
+            embedding: vec![1.0, 0.0],
+            payload: payload.into_bytes(),
+            forgotten: false,
+        });
+    }
+    let authority = GovernedMemoryProjection::new(
+        TenantId::validated("acme").unwrap(),
+        graph,
+        trust,
+        MemoryLoadoutPlan::new([MemoryLoadoutBinding::new(
+            MemorySpace::Tenant,
+            100,
+            MemoryUsageMode::Bootstrap,
+        )
+        .unwrap()])
+        .unwrap(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    drop(
+        ProviderGenerationStore::initialize(
+            &provider,
+            authority,
+            RecoveryConfig {
+                dimension: 2,
+                simhash_bits: 64,
+                per_tenant_capacity: COUNT,
+                seed: 42,
+            },
+            &population,
+        )
+        .unwrap(),
+    );
+    let provision_ns = started.elapsed().as_nanos() as u64;
+    let (token, public) = token();
+    let env = [("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED", "1")];
+    let mut prior = BTreeMap::new();
+    let mut ordinary_ns = Vec::new();
+    let mut bounded_ns = Vec::new();
+    let mut boot_ns = Vec::new();
+    let mut returned = 0usize;
+    let mut deferred = 0usize;
+    let mut original_bytes = 0usize;
+    let mut packed_bytes = 0usize;
+    let mut rid = 0u64;
+    for restart in 0..3 {
+        let boot = Instant::now();
+        let mut server =
+            ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &env);
+        let listed =
+            server.request(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":null}));
+        assert!(listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == TOOL));
+        boot_ns.push(boot.elapsed().as_nanos() as u64);
+        for group in 0..8 {
+            let args = json!({"query":format!("sector{group:02}"),"k":64,"context_max_items":64,"context_max_payload_bytes":262144});
+            // Alternate order between arms to avoid always giving one the warmed index.
+            let mut pair = BTreeMap::new();
+            for cost in if (restart + group) % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            } {
+                rid += 1;
+                let mut request = call(rid, "acme", &format!("e4-{rid}"), args.clone());
+                if cost {
+                    request["params"]["name"] = json!(TOOL);
+                    request["params"]["arguments"]["result_max_json_bytes"] = json!(CAP);
+                }
+                let tick = Instant::now();
+                let response = server.request(request);
+                let elapsed = tick.elapsed().as_nanos() as u64;
+                assert_eq!(response["id"], rid);
+                assert!(response.get("error").is_none());
+                assert_ne!(response["result"]["isError"], true);
+                if cost {
+                    bounded_ns.push(elapsed);
+                } else {
+                    ordinary_ns.push(elapsed);
+                }
+                pair.insert(cost, response["result"].clone());
+            }
+            let ordinary = &pair[&false];
+            let bounded = &pair[&true];
+            let all = ordinary["structuredContent"]["items"].as_array().unwrap();
+            let some = bounded["structuredContent"]["items"].as_array().unwrap();
+            assert!(all.len() > some.len() && !some.is_empty());
+            let raw = serde_json::to_vec(bounded).unwrap();
+            assert!(raw.len() <= CAP);
+            assert_eq!(
+                bounded["structuredContent"]["qpage_result_json_bytes"],
+                raw.len()
+            );
+            assert_eq!(
+                bounded["structuredContent"]["qpage_deferred_items"],
+                all.len() - some.len()
+            );
+            assert_eq!(
+                ordinary["structuredContent"]["projection_sha256"],
+                bounded["structuredContent"]["projection_sha256"]
+            );
+            let mut cursor = 0;
+            for item in some {
+                let offset = all[cursor..]
+                    .iter()
+                    .position(|original| original == item)
+                    .expect("bounded result must be exact subsequence");
+                cursor += offset + 1;
+            }
+            for item in all {
+                let idx: usize = item["asset_id"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("asset-")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(idx / 128, group);
+                assert_ne!(idx % 8, 0, "quarantined result escaped");
+            }
+            returned += some.len();
+            deferred += all.len() - some.len();
+            original_bytes += serde_json::to_vec(ordinary).unwrap().len();
+            packed_bytes += raw.len();
+            if restart == 0 {
+                prior.insert(group, pair);
+            } else {
+                assert_eq!(prior[&group], pair);
+            }
+        }
+        server.stop();
+    }
+    ordinary_ns.sort_unstable();
+    bounded_ns.sort_unstable();
+    let p95 = |xs: &[u64]| xs[(xs.len() * 95).div_ceil(100) - 1];
+    println!(
+        "\nE4_QPAGE_STDIO_SYNTHETIC {}",
+        json!({
+            "population": COUNT, "paired_queries": ordinary_ns.len(), "restarts": 3,
+            "provision_ns": provision_ns, "spawn_to_tool_list_ns": boot_ns,
+            "ordinary_latency_ns_sorted": ordinary_ns, "bounded_latency_ns_sorted": bounded_ns,
+            "ordinary_p95_ns": p95(&ordinary_ns), "bounded_p95_ns": p95(&bounded_ns),
+            "ordinary_result_json_bytes_total": original_bytes, "bounded_result_json_bytes_total": packed_bytes,
+            "retained_items": returned, "deferred_items": deferred, "result_json_cap": CAP,
+            "scope": "synthetic_real_served_route_not_rag_or_model_quality"
+        })
+    );
+}

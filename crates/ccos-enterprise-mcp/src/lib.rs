@@ -62,6 +62,7 @@ pub mod governed_advanced_qpages;
 pub mod governed_connections;
 pub mod governed_context_tool;
 pub mod governed_document_recall;
+pub mod governed_sharded_recall;
 pub use governed_document_recall::{
     document_recall_result, govern_governed_document_recall, governed_document_recall_tool_spec,
     parse_document_recall_arguments, recall_governed_documents, serve_document_recall,

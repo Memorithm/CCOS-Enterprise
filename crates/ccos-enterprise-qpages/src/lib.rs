@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 pub mod budget;
 pub mod causal;
 pub mod connections;
+pub mod dormancy_policy;
 pub mod evidence;
 pub mod federated;
 pub mod hierarchy;

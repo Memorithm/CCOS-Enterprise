@@ -1,0 +1,45 @@
+name: E7 governed shard capacity
+
+on:
+  pull_request:
+    paths:
+      - 'crates/ccos-enterprise-mcp/tests/governed_shard_capacity_stdio.rs'
+      - 'crates/ccos-enterprise-mcp/src/governed_sharded_recall.rs'
+      - '.github/workflows/e7-shard-capacity.yml'
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Native bounded 8M-accounting-unit served fixture
+        env:
+          CCOS_E7_LARGE_SHARD_BENCH: '1'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p ccos-enterprise-mcp --test governed_shard_capacity_stdio e7_real_served_8m_index_capacity -- --exact --ignored --nocapture | tee "$RUNNER_TEMP/e7-large.log"
+          test "$(grep -c '^E7_SHARDED_STDIO_SYNTHETIC ' "$RUNNER_TEMP/e7-large.log")" = 1
+          sed -n 's/^E7_SHARDED_STDIO_SYNTHETIC //p' "$RUNNER_TEMP/e7-large.log" > "$RUNNER_TEMP/e7-large.json"
+          python3 -m json.tool "$RUNNER_TEMP/e7-large.json" >/dev/null
+          git diff --exit-code -- Cargo.lock
+      - name: Native lexical capacity and fair synthetic temporal comparison
+        run: |
+          set -euo pipefail
+          cargo run --release --locked -p ccos-enterprise-mcp --example e7_native_index_capacity | tee "$RUNNER_TEMP/e7-native.jsonl"
+          test "$(wc -l < "$RUNNER_TEMP/e7-native.jsonl")" = 5
+          cargo run --release --locked -p ccos-enterprise-mcp --example e7_temporal_comparison | tee "$RUNNER_TEMP/e7-temporal.log"
+          grep '^E7_SYNTHETIC_RETRIEVAL ' "$RUNNER_TEMP/e7-temporal.log"
+      - name: Preserve bounded qualification receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: e7-sharded-stdio-synthetic
+          path: |
+            ${{ runner.temp }}/e7-large.json
+            ${{ runner.temp }}/e7-native.jsonl
+            ${{ runner.temp }}/e7-temporal.log
+          if-no-files-found: error

@@ -179,7 +179,9 @@ impl ServerProcess {
             .env_remove("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT")
             .env_remove("CCOS_ENTERPRISE_CONNECTION_JOURNAL_ROOT")
             .env_remove("CCOS_ENTERPRISE_CONNECTION_JOURNAL_HEAD")
-            .env_remove("CCOS_ENTERPRISE_SEGMENTED_PROVIDER");
+            .env_remove("CCOS_ENTERPRISE_SEGMENTED_PROVIDER")
+            .env_remove("CCOS_ENTERPRISE_SHARD_MANIFEST")
+            .env_remove("CCOS_ENTERPRISE_SHARD_MANIFEST_SHA256");
         for name in [
             "CCOS_ENTERPRISE_DOCUMENT_RANKING",
             "CCOS_ENTERPRISE_DOCUMENT_ENCODER_DIR",
@@ -2016,4 +2018,248 @@ fn a8_worker_fixed_roster_reaches_actual_governed_read_and_matches_off_on() {
         assert!(!output.status.success());
         assert!(output.stdout.is_empty(), "partial ranks emitted");
     }
+}
+
+fn shard_projection(
+    documents: &[(String, String)],
+    quarantined: Option<&str>,
+) -> (GovernedMemoryProjection, Vec<RecoveryRecord>) {
+    let mut graph = MemoryLineageGraph::new();
+    let mut trust = BTreeMap::new();
+    let mut rows = Vec::new();
+    for (name, body) in documents {
+        let asset = id(name);
+        graph
+            .register(
+                MemoryAssetDescriptor::new(
+                    asset.clone(),
+                    MemorySpace::Tenant,
+                    MemoryStratum::Evidence,
+                    MemoryLineage::root([MemoryEvidenceRef::new(format!("audit:{name}")).unwrap()])
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let state = if quarantined == Some(name.as_str()) {
+            MemoryValidationState::Quarantined
+        } else {
+            MemoryValidationState::Verified
+        };
+        trust.insert(
+            asset.clone(),
+            MemoryTrustMetadata::new(state, 1, 1, 0, [format!("proof:{name}")]).unwrap(),
+        );
+        rows.push(RecoveryRecord {
+            asset_id: asset,
+            embedding: vec![1.0, 0.0],
+            payload: body.as_bytes().to_vec(),
+            forgotten: false,
+        });
+    }
+    let tenant = TenantId::validated("acme").unwrap();
+    let loadout = MemoryLoadoutPlan::new([MemoryLoadoutBinding::new(
+        MemorySpace::Tenant,
+        100,
+        MemoryUsageMode::Bootstrap,
+    )
+    .unwrap()])
+    .unwrap();
+    (
+        GovernedMemoryProjection::new(tenant, graph, trust, loadout).unwrap(),
+        rows,
+    )
+}
+fn shard_manifest(
+    primary: &ProviderGenerationStore,
+    extra: &ProviderGenerationStore,
+    max_units: usize,
+) -> Vec<u8> {
+    use ccos_enterprise_mcp::governed_sharded_recall::{merge_projections, ShardPin};
+    use sha2::{Digest, Sha256};
+    let union =
+        merge_projections(primary.tenant(), [primary.governance(), extra.governance()]).unwrap();
+    let union_hash: [u8; 32] =
+        Sha256::digest(ccos_enterprise_memory::encode_governed_memory_projection(&union).unwrap())
+            .into();
+    let pin = |s: &ProviderGenerationStore| {
+        let p = ShardPin::from_store(s).unwrap();
+        json!({"generation":p.generation,"image_sha256":p.image_sha256,"projection_sha256":p.projection_sha256})
+    };
+    serde_json::to_vec(&json!({"schema_version":1,"tenant":"acme","checkpoint_sha256":vec![11u8;32],"primary_label":"primary","primary":pin(primary),"extras":[{"label":"extra","root":extra.root(),"pin":pin(extra)}],"union_projection_sha256":union_hash,"max_documents":131072,"max_utf8_bytes":67108864,"max_accounting_units":max_units})).unwrap()
+}
+fn shard_query(rid: u64, term: &str) -> Value {
+    let mut v = call(
+        rid,
+        "acme",
+        &format!("shard-{rid}"),
+        json!({"query":term,"k":8,"context_max_items":8,"context_max_payload_bytes":65536,"result_max_json_bytes":131072}),
+    );
+    v["params"]["name"] = json!(ccos_enterprise_mcp::governed_sharded_recall::SHARDED_TOOL);
+    v
+}
+#[test]
+fn sharded_recall_uses_global_verified_index_and_current_exact_sources() {
+    use ccos_enterprise_mcp::governed_sharded_recall::{merge_projections, SHARDED_TOOL};
+    use sha2::{Digest, Sha256};
+    let root = Directory::new();
+    let primary_path = root.0.join("primary");
+    let extra_path = root.0.join("extra");
+    let (a, ar) = shard_projection(
+        &[
+            ("a".into(), "maintenance pump vibration".into()),
+            ("b".into(), "maintenance sensor report".into()),
+        ],
+        None,
+    );
+    let (b, br) = shard_projection(
+        &[
+            ("c".into(), "maintenance pump vibration report".into()),
+            ("d".into(), "maintenance valve inspection".into()),
+        ],
+        None,
+    );
+    let primary =
+        ProviderGenerationStore::initialize(&primary_path, a.clone(), config(), &ar).unwrap();
+    let extra = ProviderGenerationStore::initialize(&extra_path, b.clone(), config(), &br).unwrap();
+    let manifest = shard_manifest(&primary, &extra, 1000);
+    let manifest_path = root.0.join("shards.json");
+    std::fs::write(&manifest_path, &manifest).unwrap();
+    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hash = hex(Sha256::digest(&manifest).into());
+    let union =
+        merge_projections(primary.tenant(), [primary.governance(), extra.governance()]).unwrap();
+    let all: Vec<_> = ar.iter().chain(&br).cloned().collect();
+    drop(primary);
+    drop(extra);
+    let baseline_path = root.0.join("baseline");
+    drop(ProviderGenerationStore::initialize(&baseline_path, union, config(), &all).unwrap());
+    let (token, public) = token();
+    let mut baseline = ServerProcess::spawn(
+        &root.0.join("baseline-state"),
+        &baseline_path,
+        &token,
+        &public,
+    );
+    let mut q = shard_query(1, "maintenance pump");
+    q["params"]["name"] = json!("memory.document_recall");
+    let reference = baseline.request(q);
+    assert_ne!(reference["result"]["isError"], true, "{reference}");
+    baseline.stop();
+    let mut off = ServerProcess::spawn(&root.0.join("off-state"), &primary_path, &token, &public);
+    assert_eq!(
+        off.request(shard_query(1, "pump"))["result"]["isError"],
+        true
+    );
+    off.stop();
+    let state = root.0.join("shard-state");
+    let env = [
+        (
+            "CCOS_ENTERPRISE_SHARD_MANIFEST",
+            manifest_path.to_str().unwrap(),
+        ),
+        ("CCOS_ENTERPRISE_SHARD_MANIFEST_SHA256", hash.as_str()),
+        ("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE", "development"),
+    ];
+    let mut served =
+        ServerProcess::spawn_with_env(&state, &primary_path, &token, &public, None, &env);
+    // A child spawn is not a readiness barrier. Wait for a response proving
+    // startup acquired the extra provider owner before checking exclusivity.
+    let tools = served.request(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":null}));
+    assert!(tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["name"] == SHARDED_TOOL));
+    assert!(
+        ProviderGenerationStore::open(&extra_path, TenantId::validated("acme").unwrap()).is_err()
+    );
+    let actual = served.request(shard_query(2, "maintenance pump"));
+    assert_ne!(actual["result"]["isError"], true, "{actual}");
+    let expected = reference["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap();
+    let got = actual["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(got.len(), expected.len());
+    for (x, y) in got.iter().zip(expected) {
+        for key in [
+            "asset_id",
+            "score",
+            "text",
+            "payload_sha256",
+            "projection_sha256",
+            "evidence",
+        ] {
+            assert_eq!(x[key], y[key], "key {key}");
+        }
+        assert!(x["source_shard"] == "primary" || x["source_shard"] == "extra");
+    }
+    assert_eq!(
+        actual["result"]["structuredContent"]["indexed_documents"],
+        4
+    );
+    let mut foreign = shard_query(3, "pump");
+    foreign["params"]["_meta"]["ccos"]["tenant_id"] = json!("globex");
+    let denied = served.request(foreign);
+    assert!(denied.get("error").is_some() || denied["result"]["isError"] == true);
+    let mut small = shard_query(4, "pump");
+    small["params"]["arguments"]["result_max_json_bytes"] = json!(1);
+    assert_eq!(served.request(small)["result"]["isError"], true);
+    let mut write = call(
+        5,
+        "acme",
+        "shard-benign",
+        json!({"asset_id":"unrelated","evidence_ref":"audit:unrelated","embedding":[1.0,0.0],"payload_bytes":b"new unrelated".as_slice()}),
+    );
+    write["params"]["name"] = json!("memory.evidence.write");
+    assert_eq!(
+        served.request(write)["result"]["structuredContent"]["generation"],
+        1
+    );
+    assert_eq!(
+        served.request(shard_query(6, "pump"))["result"]["isError"],
+        true
+    );
+    served.stop();
+    assert!(
+        !ServerProcess::command(&state, &primary_path, &token, &public, &env)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // Re-pin after the ordinary write. An invalidation in the extra shard is
+    // retained in the merged authority and excluded before ranking.
+    let primary =
+        ProviderGenerationStore::open(&primary_path, TenantId::validated("acme").unwrap()).unwrap();
+    let extra =
+        ProviderGenerationStore::open(&extra_path, TenantId::validated("acme").unwrap()).unwrap();
+    let mut withdrawn = b;
+    withdrawn.graph.invalidate(&id("c")).unwrap();
+    let extra = extra.advance(withdrawn, config(), &br).unwrap();
+    let new_manifest = shard_manifest(&primary, &extra, 1000);
+    let new_hash = hex(Sha256::digest(&new_manifest).into());
+    std::fs::write(&manifest_path, &new_manifest).unwrap();
+    drop(primary);
+    drop(extra);
+    let mut new_env = env;
+    new_env[1].1 = new_hash.as_str();
+    let mut current =
+        ServerProcess::spawn_with_env(&state, &primary_path, &token, &public, None, &new_env);
+    let result = current.request(shard_query(7, "maintenance pump"));
+    assert_ne!(result["result"]["isError"], true);
+    let ids: Vec<_> = result["result"]["structuredContent"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["asset_id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&"c") && !ids.contains(&"unrelated"));
+    assert_eq!(
+        result["result"]["structuredContent"]["indexed_documents"],
+        3
+    );
+    current.stop();
 }

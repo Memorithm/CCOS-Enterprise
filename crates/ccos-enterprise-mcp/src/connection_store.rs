@@ -229,6 +229,35 @@ impl Store {
         self.head()?;
         Ok(&self.index)
     }
+    /// Bounded read-only proposal preview against the selected current index.
+    /// The gate only tracks observed cues. A proposal is not an approval and
+    /// does not publish, read a body, or change weights or the active graph.
+    pub fn preview_dormancy(
+        &self,
+        gate: &mut ccos_enterprise_qpages::dormancy_policy::Gate,
+        authority: &Authority<'_>,
+        expected: Head,
+        observations: &[ccos_enterprise_qpages::dormancy_policy::Observation],
+    ) -> Result<Vec<ccos_enterprise_qpages::dormancy_policy::Proposal>, Error> {
+        if self.head()? != expected {
+            return Err(Error::Stale);
+        }
+        if observations.len() > ccos_enterprise_qpages::connections::MAX_CANDIDATES {
+            return Err(Error::Format);
+        }
+        for observation in observations {
+            self.index
+                .validate_current_version(authority, expected.epoch, observation.version)?;
+        }
+        gate.propose(
+            authority,
+            expected.epoch,
+            self.index.active_count(),
+            observations,
+        )
+        .map_err(|_| Error::Stale)
+    }
+
     /// Privileged preparation of bounded inert bytes; never execution.
     pub fn put_body(&self, bytes: &[u8]) -> Result<BodyReceipt, Error> {
         self.head()?;
@@ -716,5 +745,62 @@ mod tests {
             count += got.links.len();
         }
         assert_eq!(count, 5000);
+    }
+
+    #[test]
+    fn actual_owner_proposes_only_exact_current_versions_without_activation() {
+        use ccos_enterprise_qpages::dormancy_policy::{Action, Gate, Observation, Policy};
+        let dir = Dir::new();
+        let (r, p) = gates();
+        let proofs = BTreeSet::from([PROOF]);
+        let a = Authority {
+            scope: SCOPE,
+            proofs: &proofs,
+        };
+        let mut store = Store::initialize(&dir.0, &r, &p, SCOPE, base()).unwrap();
+        let body = store.put_body(b"rare").unwrap();
+        let initial = store.head().unwrap();
+        let v = version(0, body);
+        let head = store.publish_reviewed(&r, &p, &a, initial, v).unwrap();
+        let mut gate = Gate::new(
+            SCOPE,
+            head.epoch,
+            Policy {
+                wake_streak: 2,
+                sleep_streak: 2,
+                strong_score: 10,
+                weak_score: 0,
+                active_limit: 32,
+                max_observations: 4,
+            },
+        )
+        .unwrap();
+        let observation = |tick| Observation {
+            tick,
+            version: v,
+            utility: 10,
+            rare_confirmation: None,
+        };
+        assert!(store
+            .preview_dormancy(&mut gate, &a, head, &[observation(1)])
+            .unwrap()
+            .is_empty());
+        let proposals = store
+            .preview_dormancy(&mut gate, &a, head, &[observation(2)])
+            .unwrap();
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(proposals[0].action, Action::Wake);
+        assert_eq!(store.head().unwrap(), head);
+        assert_eq!(
+            store.index().unwrap().snapshot().versions[0].tier,
+            Tier::Secondary
+        );
+        let changed = Observation {
+            version: Version { priority: 6, ..v },
+            ..observation(3)
+        };
+        assert!(store
+            .preview_dormancy(&mut gate, &a, head, &[changed])
+            .is_err());
     }
 }

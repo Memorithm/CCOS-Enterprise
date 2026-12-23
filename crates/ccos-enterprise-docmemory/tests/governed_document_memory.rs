@@ -354,3 +354,76 @@ fn invalid_embedding_does_not_change_governed_identity_or_payload() {
     write(&mut gov, 2, "valid second evidence").unwrap();
     assert_eq!(gov.len(&t("acme"), &space), 2);
 }
+
+#[test]
+fn shared_text_preserves_replacements_deletions_and_tenant_space_boundaries() {
+    for cfg in [
+        DocRankConfig::default(),
+        fused(),
+        DocRankConfig {
+            mode: RankMode::Dense,
+            ..Default::default()
+        },
+    ] {
+        let mut gov = mk(cfg);
+        let tenant_space = MemorySpace::Tenant;
+        let project = MemorySpace::project("p1").unwrap();
+        let asset = id(7);
+        let insert =
+            |gov: &mut GovernedDocumentMemory<_, _>, org: &str, space: &MemorySpace, text: &str| {
+                gov.insert_document(TenantScope::new(
+                    t(org),
+                    GovernedDocumentWrite {
+                        asset_id: &asset,
+                        space,
+                        text,
+                    },
+                ))
+                .unwrap();
+            };
+        let recall = |gov: &mut GovernedDocumentMemory<_, _>, org: &str, space: &MemorySpace| {
+            let lo = MemoryLoadout::new([space.clone()]).unwrap();
+            gov.recall_documents(TenantScope::new(
+                t(org),
+                DocumentRecallQuery {
+                    text: "équipement",
+                    k: 3,
+                    loadout: &lo,
+                },
+            ))
+            .unwrap()
+        };
+        insert(&mut gov, "acme", &tenant_space, "équipement ancien");
+        insert(&mut gov, "globex", &tenant_space, "équipement autre tenant");
+        insert(&mut gov, "acme", &project, "équipement projet");
+        insert(&mut gov, "acme", &tenant_space, "équipement nouveau\n");
+        assert_eq!(
+            recall(&mut gov, "acme", &tenant_space)[0].payload,
+            "équipement nouveau\n".as_bytes()
+        );
+        assert_eq!(
+            recall(&mut gov, "globex", &tenant_space)[0].payload,
+            "équipement autre tenant".as_bytes()
+        );
+        assert_eq!(
+            recall(&mut gov, "acme", &project)[0].payload,
+            "équipement projet".as_bytes()
+        );
+
+        assert!(gov.delete_document(&t("acme"), &tenant_space, &asset));
+        assert!(recall(&mut gov, "acme", &tenant_space).is_empty());
+        insert(&mut gov, "acme", &tenant_space, "équipement réintroduit");
+        assert_eq!(
+            recall(&mut gov, "acme", &tenant_space)[0].payload,
+            "équipement réintroduit".as_bytes()
+        );
+        assert_eq!(
+            recall(&mut gov, "globex", &tenant_space)[0].payload,
+            "équipement autre tenant".as_bytes()
+        );
+        assert_eq!(
+            recall(&mut gov, "acme", &project)[0].payload,
+            "équipement projet".as_bytes()
+        );
+    }
+}

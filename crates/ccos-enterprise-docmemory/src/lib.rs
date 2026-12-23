@@ -135,8 +135,6 @@ struct Partition<E: Encoder> {
     memory: DocumentMemory<E>,
     by_asset: BTreeMap<MemoryAssetId, u64>,
     by_slot: BTreeMap<u64, MemoryAssetId>,
-    // Payload copy kept in the adapter so Core `DocumentMemory` stays unchanged.
-    texts: BTreeMap<u64, String>,
     next: u64,
 }
 
@@ -146,7 +144,6 @@ impl<E: Encoder> Partition<E> {
             memory: DocumentMemory::new(encoder, config),
             by_asset: BTreeMap::new(),
             by_slot: BTreeMap::new(),
-            texts: BTreeMap::new(),
             next: 0,
         }
     }
@@ -154,7 +151,6 @@ impl<E: Encoder> Partition<E> {
     fn upsert(&mut self, write: GovernedDocumentWrite<'_>) -> Result<(), DocumentMemoryError> {
         if let Some(&slot) = self.by_asset.get(write.asset_id) {
             self.memory.upsert(slot, write.text)?;
-            self.texts.insert(slot, write.text.to_string());
         } else {
             let slot = self.next;
             let next = slot.checked_add(1).ok_or(DocumentMemoryError::Memory(
@@ -164,7 +160,6 @@ impl<E: Encoder> Partition<E> {
             self.memory.upsert(slot, write.text)?;
             self.by_asset.insert(write.asset_id.clone(), slot);
             self.by_slot.insert(slot, write.asset_id.clone());
-            self.texts.insert(slot, write.text.to_string());
             self.next = next;
         }
         Ok(())
@@ -245,7 +240,6 @@ impl<E: Encoder, F: Fn() -> E, S: IngestScorer> GovernedDocumentMemory<E, F, S> 
         match p.by_asset.remove(asset_id) {
             Some(slot) => {
                 p.by_slot.remove(&slot);
-                p.texts.remove(&slot);
                 p.memory.delete(slot)
             }
             None => false,
@@ -289,11 +283,21 @@ impl<E: Encoder, F: Fn() -> E, S: IngestScorer> GovernedDocumentMemory<E, F, S> 
                     .ok_or(DocumentMemoryError::Memory(
                         MemoryError::InvalidConfiguration("document slot without asset id"),
                     ))?;
+                if p.by_asset.get(&asset_id) != Some(&s.id) {
+                    return Err(DocumentMemoryError::Memory(
+                        MemoryError::InvalidConfiguration("inconsistent document slot identity"),
+                    ));
+                }
+                // Ranking and emitted evidence now reference the same stored text.
+                // A missing payload is an index inconsistency, not empty evidence.
                 let payload = p
-                    .texts
-                    .get(&s.id)
-                    .map(|t| t.as_bytes().to_vec())
-                    .unwrap_or_default();
+                    .memory
+                    .text(s.id)
+                    .ok_or(DocumentMemoryError::Memory(
+                        MemoryError::InvalidConfiguration("ranked document has no text"),
+                    ))?
+                    .as_bytes()
+                    .to_vec();
                 out.push(GovernedMemoryObservation {
                     asset_id,
                     space: space.clone(),
@@ -310,5 +314,65 @@ impl<E: Encoder, F: Fn() -> E, S: IngestScorer> GovernedDocumentMemory<E, F, S> 
         });
         out.truncate(q.k);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod shared_text_tests {
+    use super::*;
+    use ccos_core::doc_memory::RankMode;
+    struct Lexical;
+    impl Encoder for Lexical {
+        fn embedding_dim(&self) -> usize {
+            1
+        }
+        fn encode(&mut self, _: &str) -> Vec<f32> {
+            vec![1.0]
+        }
+    }
+
+    #[test]
+    fn inconsistent_slot_identity_fails_closed() {
+        let tenant = TenantId::new("acme").unwrap();
+        let asset = MemoryAssetId::new("a").unwrap();
+        let other = MemoryAssetId::new("b").unwrap();
+        let space = MemorySpace::Tenant;
+        let mut memory = GovernedDocumentMemory::new(
+            || Lexical,
+            DocRankConfig {
+                mode: RankMode::Lexical,
+                ..Default::default()
+            },
+        );
+        memory
+            .insert_document(TenantScope::new(
+                tenant.clone(),
+                GovernedDocumentWrite {
+                    asset_id: &asset,
+                    space: &space,
+                    text: "machine équipement",
+                },
+            ))
+            .unwrap();
+        memory
+            .partitions
+            .get_mut(&(tenant.clone(), space.clone()))
+            .unwrap()
+            .by_slot
+            .insert(0, other);
+        let loadout = ccos_enterprise_memory::MemoryLoadout::tenant_only();
+        assert!(matches!(
+            memory.recall_documents(TenantScope::new(
+                tenant,
+                DocumentRecallQuery {
+                    text: "machine",
+                    k: 1,
+                    loadout: &loadout,
+                }
+            )),
+            Err(DocumentMemoryError::Memory(
+                MemoryError::InvalidConfiguration("inconsistent document slot identity")
+            ))
+        ));
     }
 }

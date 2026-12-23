@@ -24,10 +24,15 @@
 use crate::util::write_durable;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const MAGIC: u64 = 0xC01D_1DEC_0000_0001;
+// Defensive per-field and resident-index ceilings. Keep the existing wire format;
+// the same limits apply on write, so this writer cannot create an unreadable segment.
+const MAX_KEY_BYTES: usize = 1024 * 1024;
+const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SPARSE_BYTES: u64 = 64 * 1024 * 1024;
 const STRIDE: usize = 64; // one sparse entry per 64 records
 
 fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -48,6 +53,21 @@ pub fn write_segment(path: &Path, records: &[(&str, &[u8])]) -> io::Result<()> {
                 "segment records must be strictly ascending by key",
             ));
         }
+    }
+    let mut index_bytes = 4u64;
+    for (i, (key, value)) in records.iter().enumerate() {
+        check_field_limits(key, value.len())?;
+        if i % STRIDE == 0 {
+            index_bytes = index_bytes
+                .checked_add(12 + key.len() as u64)
+                .ok_or_else(|| corrupt("sparse index size overflow"))?;
+        }
+    }
+    if index_bytes > MAX_SPARSE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "sparse index is too large",
+        ));
     }
     let mut buf = Vec::new();
     let mut sparse: Vec<(&str, u64)> = Vec::new();
@@ -79,29 +99,104 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// Open a segment written by [`write_segment`], loading only its sparse index.
+    /// Open an immutable segment, checking its sparse index against all record
+    /// boundaries and keys. Values stay on disk: validation skips their payloads.
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let path = path.into();
-        let mut f = std::fs::File::open(&path)?;
+        Self::open_inner(path.into(), false)
+    }
+
+    fn open_tagged(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_inner(path.into(), true)
+    }
+
+    fn open_inner(path: PathBuf, tagged: bool) -> io::Result<Self> {
+        let mut f = BufReader::new(std::fs::File::open(&path)?);
         let len = f.seek(SeekFrom::End(0))?;
-        if len < 16 {
-            return Err(corrupt("segment shorter than its footer"));
-        }
-        f.seek(SeekFrom::Start(len - 16))?;
+        let footer = len
+            .checked_sub(16)
+            .ok_or_else(|| corrupt("segment shorter than its footer"))?;
+        f.seek(SeekFrom::Start(footer))?;
         let sparse_offset = read_u64(&mut f)?;
         if read_u64(&mut f)? != MAGIC {
             return Err(corrupt("bad segment magic"));
         }
-        if sparse_offset > len - 16 {
-            return Err(corrupt("sparse offset past end"));
+        let index_bytes = footer
+            .checked_sub(sparse_offset)
+            .ok_or_else(|| corrupt("sparse offset past end"))?;
+        if !(4..=MAX_SPARSE_BYTES).contains(&index_bytes) {
+            return Err(corrupt("invalid sparse index size"));
         }
         f.seek(SeekFrom::Start(sparse_offset))?;
         let count = read_u32(&mut f)? as usize;
-        let mut sparse = Vec::with_capacity(count);
+        if count as u64 > (index_bytes - 4) / 12 {
+            return Err(corrupt("sparse count exceeds index bytes"));
+        }
+        let mut sparse = Vec::new();
+        sparse
+            .try_reserve_exact(count)
+            .map_err(|_| corrupt("sparse index allocation refused"))?;
+        let mut pos = sparse_offset + 4;
         for _ in 0..count {
-            let key = read_string(&mut f)?;
+            let key = read_string(&mut f, &mut pos, footer)?;
+            if remaining(pos, footer)? < 8 {
+                return Err(corrupt("truncated sparse offset"));
+            }
             let off = read_u64(&mut f)?;
+            pos += 8;
+            if off >= sparse_offset
+                || sparse
+                    .last()
+                    .is_some_and(|(previous, offset): &(String, u64)| {
+                        previous >= &key || *offset >= off
+                    })
+            {
+                return Err(corrupt("sparse keys or offsets out of order"));
+            }
             sparse.push((key, off));
+        }
+        if pos != footer {
+            return Err(corrupt("unexpected bytes after sparse index"));
+        }
+        f.seek(SeekFrom::Start(0))?;
+        let mut records = 0usize;
+        let mut sparse_index = 0usize;
+        let mut previous: Option<String> = None;
+        pos = 0;
+        while pos < sparse_offset {
+            let offset = pos;
+            let key = read_string(&mut f, &mut pos, sparse_offset)?;
+            if previous.as_ref().is_some_and(|prior| prior >= &key) {
+                return Err(corrupt("record keys out of order"));
+            }
+            if records % STRIDE == 0 {
+                if !sparse
+                    .get(sparse_index)
+                    .is_some_and(|(k, off)| k == &key && *off == offset)
+                {
+                    return Err(corrupt("sparse entry does not match record boundary"));
+                }
+                sparse_index += 1;
+            }
+            if tagged {
+                let length = field_len(&mut f, &mut pos, sparse_offset, MAX_VALUE_BYTES)?;
+                if length == 0 {
+                    return Err(corrupt("missing husk tag"));
+                }
+                let mut tag = [0u8; 1];
+                f.read_exact(&mut tag)?;
+                if tag[0] != TAG_PRESENT && !(tag[0] == TAG_TOMBSTONE && length == 1) {
+                    return Err(corrupt("invalid husk record tag"));
+                }
+                f.seek_relative((length - 1) as i64)?;
+                pos += length as u64;
+            } else {
+                skip_bytes(&mut f, &mut pos, sparse_offset, MAX_VALUE_BYTES)?;
+            }
+            previous = Some(key);
+            records += 1;
+        }
+        if pos != sparse_offset || sparse_index != sparse.len() {
+            return Err(corrupt("inconsistent record and sparse index boundaries"));
         }
         Ok(Segment {
             path,
@@ -121,28 +216,31 @@ impl Segment {
         if self.sparse.is_empty() {
             return Ok(None);
         }
-        // Largest sparse key ≤ `key` (records before the first sparse key can't exist,
-        // since the first record is always a sparse entry).
-        let start = match self.sparse.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
-            Ok(i) => return self.read_at(self.sparse[i].1, key), // exact sparse key
-            Err(0) => return Ok(None),                           // before the first key
-            Err(i) => self.sparse[i - 1].1,
+        // Find the only candidate block; the validated next sparse offset caps the scan.
+        let block = match self.sparse.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+            Ok(i) => i,
+            Err(0) => return Ok(None),
+            Err(i) => i - 1,
         };
-        self.read_at(start, key)
+        let end = self
+            .sparse
+            .get(block + 1)
+            .map_or(self.records_end, |entry| entry.1);
+        self.read_at(self.sparse[block].1, end, key)
     }
 
-    fn read_at(&self, start: u64, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let mut f = std::fs::File::open(&self.path)?;
+    fn read_at(&self, start: u64, end: u64, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let mut f = BufReader::new(std::fs::File::open(&self.path)?);
         f.seek(SeekFrom::Start(start))?;
         let mut pos = start;
-        while pos < self.records_end {
-            let k = read_string(&mut f)?;
-            let v = read_bytes(&mut f)?;
-            pos += 8 + k.len() as u64 + v.len() as u64;
+        while pos < end {
+            let k = read_string(&mut f, &mut pos, end)?;
             match k.as_str().cmp(key) {
-                std::cmp::Ordering::Equal => return Ok(Some(v)),
-                std::cmp::Ordering::Greater => return Ok(None), // sorted: passed it
-                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => {
+                    return read_bytes(&mut f, &mut pos, end, MAX_VALUE_BYTES).map(Some)
+                }
+                std::cmp::Ordering::Greater => return Ok(None),
+                std::cmp::Ordering::Less => skip_bytes(&mut f, &mut pos, end, MAX_VALUE_BYTES)?,
             }
         }
         Ok(None)
@@ -151,13 +249,12 @@ impl Segment {
     /// Every `(key, value)` record in ascending key order — a full scan, used by
     /// compaction to merge segments.
     pub fn records(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
-        let mut f = std::fs::File::open(&self.path)?;
+        let mut f = BufReader::new(std::fs::File::open(&self.path)?);
         let mut out = Vec::new();
         let mut pos = 0u64;
         while pos < self.records_end {
-            let k = read_string(&mut f)?;
-            let v = read_bytes(&mut f)?;
-            pos += 8 + k.len() as u64 + v.len() as u64;
+            let k = read_string(&mut f, &mut pos, self.records_end)?;
+            let v = read_bytes(&mut f, &mut pos, self.records_end, MAX_VALUE_BYTES)?;
             out.push((k, v));
         }
         Ok(out)
@@ -178,14 +275,13 @@ impl Segment {
             Err(0) => 0,
             Err(i) => self.sparse[i - 1].1,
         };
-        let mut f = std::fs::File::open(&self.path)?;
+        let mut f = BufReader::new(std::fs::File::open(&self.path)?);
         f.seek(SeekFrom::Start(start))?;
         let mut pos = start;
         let mut out = Vec::new();
         while pos < self.records_end {
-            let k = read_string(&mut f)?;
-            let v = read_bytes(&mut f)?;
-            pos += 8 + k.len() as u64 + v.len() as u64;
+            let k = read_string(&mut f, &mut pos, self.records_end)?;
+            let v = read_bytes(&mut f, &mut pos, self.records_end, MAX_VALUE_BYTES)?;
             if k.as_str() < prefix {
                 continue; // still before the prefix range
             }
@@ -217,14 +313,59 @@ fn read_u64(f: &mut impl Read) -> io::Result<u64> {
     f.read_exact(&mut b)?;
     Ok(u64::from_le_bytes(b))
 }
-fn read_bytes(f: &mut impl Read) -> io::Result<Vec<u8>> {
-    let len = read_u32(f)? as usize;
-    let mut b = vec![0u8; len];
-    f.read_exact(&mut b)?;
-    Ok(b)
+fn check_field_limits(key: &str, value_len: usize) -> io::Result<()> {
+    if key.len() > MAX_KEY_BYTES || value_len > MAX_VALUE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "segment field exceeds size limit",
+        ));
+    }
+    Ok(())
 }
-fn read_string(f: &mut impl Read) -> io::Result<String> {
-    String::from_utf8(read_bytes(f)?).map_err(|_| corrupt("non-utf8 key"))
+
+fn remaining(pos: u64, end: u64) -> io::Result<u64> {
+    end.checked_sub(pos)
+        .ok_or_else(|| corrupt("read beyond segment boundary"))
+}
+
+fn field_len(f: &mut impl Read, pos: &mut u64, end: u64, limit: usize) -> io::Result<usize> {
+    if remaining(*pos, end)? < 4 {
+        return Err(corrupt("truncated field length"));
+    }
+    let len = read_u32(f)? as usize;
+    *pos += 4;
+    if len > limit || len as u64 > remaining(*pos, end)? {
+        return Err(corrupt("field length exceeds bounds"));
+    }
+    Ok(len)
+}
+
+fn read_bytes(f: &mut impl Read, pos: &mut u64, end: u64, limit: usize) -> io::Result<Vec<u8>> {
+    let len = field_len(f, pos, end, limit)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| corrupt("field allocation refused"))?;
+    bytes.resize(len, 0);
+    f.read_exact(&mut bytes)?;
+    *pos += len as u64;
+    Ok(bytes)
+}
+
+fn skip_bytes(
+    f: &mut BufReader<std::fs::File>,
+    pos: &mut u64,
+    end: u64,
+    limit: usize,
+) -> io::Result<()> {
+    let len = field_len(f, pos, end, limit)?;
+    f.seek_relative(len as i64)?;
+    *pos += len as u64;
+    Ok(())
+}
+
+fn read_string(f: &mut impl Read, pos: &mut u64, end: u64) -> io::Result<String> {
+    String::from_utf8(read_bytes(f, pos, end, MAX_KEY_BYTES)?).map_err(|_| corrupt("non-utf8 key"))
 }
 
 /// Lever 2, brick 2 — a staged on-disk key→bytes store: a resident write buffer
@@ -324,13 +465,12 @@ fn encode_value(v: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
-/// `Some(Some(bytes))` for a live value, `Some(None)` for a tombstone, `None` if the
-/// tag byte is missing/invalid (a corrupt record — treated as a miss).
-fn decode_value(raw: &[u8]) -> Option<Option<Vec<u8>>> {
+/// Live value or exact tombstone. A malformed record is an error, never a miss.
+fn decode_value(raw: &[u8]) -> io::Result<Option<Vec<u8>>> {
     match raw.split_first() {
-        Some((&TAG_PRESENT, rest)) => Some(Some(rest.to_vec())),
-        Some((&TAG_TOMBSTONE, _)) => Some(None),
-        _ => None,
+        Some((&TAG_PRESENT, rest)) => Ok(Some(rest.to_vec())),
+        Some((&TAG_TOMBSTONE, [])) => Ok(None),
+        _ => Err(corrupt("invalid husk record tag")),
     }
 }
 
@@ -358,10 +498,18 @@ impl HuskStore {
             }
         }
         found.sort_by_key(|(seq, _)| *seq);
-        let next_seq = found.last().map_or(0, |(seq, _)| seq + 1);
+        if found.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(corrupt("duplicate segment sequence"));
+        }
+        let next_seq = match found.last() {
+            Some((seq, _)) => seq
+                .checked_add(1)
+                .ok_or_else(|| corrupt("segment sequence exhausted"))?,
+            None => 0,
+        };
         let segments = found
             .iter()
-            .map(|(_, p)| Segment::open(p))
+            .map(|(_, p)| Segment::open_tagged(p))
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             dir,
@@ -375,6 +523,11 @@ impl HuskStore {
 
     /// Insert/update `key`, flushing the memtable to a segment if it is now full.
     pub fn put(&mut self, key: &str, value: Vec<u8>) -> io::Result<()> {
+        let tagged_len = value
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| corrupt("value size overflow"))?;
+        check_field_limits(key, tagged_len)?;
         self.buffer.insert(key.to_string(), Some(value));
         self.cache.get_mut().remove(key); // the only thing that can stale the cache
         self.maybe_flush()
@@ -382,6 +535,7 @@ impl HuskStore {
 
     /// Delete `key` — a tombstone shadows any older value until [`compact`](Self::compact).
     pub fn delete(&mut self, key: &str) -> io::Result<()> {
+        check_field_limits(key, 1)?;
         self.buffer.insert(key.to_string(), None);
         self.cache.get_mut().remove(key);
         self.maybe_flush()
@@ -407,7 +561,7 @@ impl HuskStore {
         }
         for seg in self.segments.iter().rev() {
             if let Some(raw) = seg.get(key)? {
-                let result = decode_value(&raw).flatten(); // first segment wins (newest)
+                let result = decode_value(&raw)?; // first segment wins (newest)
                 if let Some(v) = &result {
                     self.cache.borrow_mut().insert(key.to_string(), v.clone());
                 }
@@ -428,14 +582,18 @@ impl HuskStore {
             .iter()
             .map(|(k, v)| (k.clone(), encode_value(v.as_deref())))
             .collect();
+        let next_seq = self
+            .next_seq
+            .checked_add(1)
+            .ok_or_else(|| corrupt("segment sequence exhausted"))?;
         let path = self.dir.join(format!("seg-{:020}", self.next_seq));
         let recs: Vec<(&str, &[u8])> = encoded
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_slice()))
             .collect();
         write_segment(&path, &recs)?;
-        self.segments.push(Segment::open(&path)?);
-        self.next_seq += 1;
+        self.segments.push(Segment::open_tagged(&path)?);
+        self.next_seq = next_seq;
         self.buffer.clear();
         Ok(())
     }
@@ -456,14 +614,13 @@ impl HuskStore {
         let mut live: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
         for seg in &self.segments {
             for (k, raw) in seg.records()? {
-                match decode_value(&raw) {
-                    Some(Some(v)) => {
+                match decode_value(&raw)? {
+                    Some(v) => {
                         live.insert(k, v);
                     }
-                    Some(None) => {
+                    None => {
                         live.remove(&k);
                     }
-                    None => {}
                 }
             }
         }
@@ -478,14 +635,18 @@ impl HuskStore {
                 .iter()
                 .map(|(k, v)| (k.clone(), encode_value(Some(v))))
                 .collect();
+            let next_seq = self
+                .next_seq
+                .checked_add(1)
+                .ok_or_else(|| corrupt("segment sequence exhausted"))?;
             let path = self.dir.join(format!("seg-{:020}", self.next_seq));
             let recs: Vec<(&str, &[u8])> = encoded
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_slice()))
                 .collect();
             write_segment(&path, &recs)?;
-            new_segments.push(Segment::open(&path)?);
-            self.next_seq += 1;
+            new_segments.push(Segment::open_tagged(&path)?);
+            self.next_seq = next_seq;
         }
         self.segments = new_segments;
         for p in old_paths {
@@ -514,9 +675,7 @@ impl HuskStore {
         for seg in &self.segments {
             // oldest → newest, so a newer write (or tombstone) overwrites an older.
             for (k, raw) in seg.records()? {
-                if let Some(inner) = decode_value(&raw) {
-                    merged.insert(k, inner);
-                }
+                merged.insert(k, decode_value(&raw)?);
             }
         }
         for (k, slot) in &self.buffer {
@@ -536,9 +695,7 @@ impl HuskStore {
         let mut merged: std::collections::BTreeMap<String, Option<Vec<u8>>> = Default::default();
         for seg in &self.segments {
             for (k, raw) in seg.scan_prefix(prefix)? {
-                if let Some(inner) = decode_value(&raw) {
-                    merged.insert(k, inner);
-                }
+                merged.insert(k, decode_value(&raw)?);
             }
         }
         for (k, slot) in self.buffer.range(prefix.to_string()..) {
@@ -609,6 +766,93 @@ mod tests {
         write_durable(&path, b"not a segment at all").unwrap();
         assert!(Segment::open(&path).is_err());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn sparse_index_matches_every_record_block_and_empty_segment() {
+        let path = tmp("block-boundaries");
+        let records: Vec<_> = (0u32..137)
+            .map(|i| (format!("key:{i:03}"), i.to_le_bytes()))
+            .collect::<Vec<(String, [u8; 4])>>();
+        let refs: Vec<_> = records
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+            .collect();
+        write_segment(&path, &refs).unwrap();
+        let seg = Segment::open(&path).unwrap();
+        assert_eq!(seg.sparse_len(), 3);
+        for (key, value) in &refs {
+            assert_eq!(seg.get(key).unwrap().as_deref(), Some(*value));
+            assert_eq!(seg.get(&format!("{key}x")).unwrap(), None);
+        }
+        let expected: Vec<_> = refs
+            .iter()
+            .filter(|(k, _)| k.starts_with("key:06"))
+            .map(|(k, v)| (k.to_string(), v.to_vec()))
+            .collect();
+        assert_eq!(seg.scan_prefix("key:06").unwrap(), expected);
+        write_segment(&path, &[]).unwrap();
+        let empty = Segment::open(&path).unwrap();
+        assert!(empty.records().unwrap().is_empty());
+        assert_eq!(empty.get("key:000").unwrap(), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn inconsistent_segment_metadata_is_rejected_at_open() {
+        let path = tmp("bad-metadata");
+        write_segment(&path, &[("a", b"x"), ("b", b"y")]).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let footer = original.len() - 16;
+        let sparse = u64::from_le_bytes(original[footer..footer + 8].try_into().unwrap()) as usize;
+        for mutation in 0..5 {
+            let mut bytes = original.clone();
+            match mutation {
+                0 => bytes[sparse..sparse + 4].copy_from_slice(&0u32.to_le_bytes()),
+                1 => bytes[sparse..sparse + 4].copy_from_slice(&u32::MAX.to_le_bytes()),
+                2 => bytes[sparse + 8] = b'z', // first sparse key must equal the first record key
+                3 => bytes[sparse + 9..sparse + 17].copy_from_slice(&1u64.to_le_bytes()),
+                4 => bytes[0..4].copy_from_slice(&u32::MAX.to_le_bytes()),
+                _ => unreachable!(),
+            }
+            write_durable(&path, &bytes).unwrap();
+            assert!(Segment::open(&path).is_err(), "mutation {mutation}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn malformed_husk_value_is_neither_a_miss_nor_a_tombstone() {
+        let dir = store_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seg-00000000000000000000");
+        write_segment(&path, &[("a", b"\x00extra"), ("b", b"")]).unwrap();
+        assert!(HuskStore::open(&dir, 8, 0).is_err());
+        write_segment(&path, &[("a", b"\x01extra"), ("b", b"\x01")]).unwrap();
+        let mut store = HuskStore::open(&dir, 8, 0).unwrap();
+        // Simulate file corruption after opening the immutable handle, in a throwaway directory.
+        write_segment(&path, &[("a", b"\x00extra"), ("b", b"\x02")]).unwrap();
+        assert!(store.get("a").is_err());
+        assert!(store.get("b").is_err());
+        assert!(store.live_entries().is_err());
+        assert!(store.scan_prefix("a").is_err());
+        store.put("c", b"valid".to_vec()).unwrap();
+        store.flush().unwrap();
+        assert!(store.compact().is_err());
+        assert_eq!(store.get("c").unwrap(), Some(b"valid".to_vec()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn field_limits_apply_before_store_mutation() {
+        let dir = store_dir();
+        let mut store = HuskStore::open(&dir, 8, 0).unwrap();
+        let oversized = "a".repeat(MAX_KEY_BYTES + 1);
+        assert!(store.put(&oversized, b"valid".to_vec()).is_err());
+        assert!(store.delete(&oversized).is_err());
+        assert_eq!(store.resident_index_len(), 0);
+        assert!(check_field_limits("key", MAX_VALUE_BYTES + 1).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     proptest! {

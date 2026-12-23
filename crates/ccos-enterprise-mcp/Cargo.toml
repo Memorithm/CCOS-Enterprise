@@ -22,6 +22,8 @@ ccos-enterprise-auth = { path = "../ccos-enterprise-auth", features = ["token-au
 ccos-enterprise-decision-service = { path = "../ccos-enterprise-decision-service" }
 ccos-enterprise-qpages = { path = "../ccos-enterprise-qpages" }
 ccos-enterprise-store = { path = "../ccos-enterprise-store" }
+# Used by the `ccos-enterprise` operator command only; the served front door never backs up.
+ccos-enterprise-backup = { path = "../ccos-enterprise-backup" }
 ccos-enterprise-execution = { path = "../ccos-enterprise-execution" }
 ccos-enterprise-skills = { path = "../ccos-enterprise-skills" }
 ccos-enterprise-skills-audit = { path = "../ccos-enterprise-skills-audit" }

@@ -171,7 +171,8 @@ impl ServerProcess {
         command
             .env_remove("CCOS_ENTERPRISE_ENVELOPE_CONFIG")
             .env_remove("CCOS_ENTERPRISE_EVIDENCE_KNOWLEDGE_ROOT")
-            .env_remove("CCOS_ENTERPRISE_SOURCE_BLOBS_ROOT");
+            .env_remove("CCOS_ENTERPRISE_SOURCE_BLOBS_ROOT")
+            .env_remove("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED");
         for name in [
             "CCOS_ENTERPRISE_DOCUMENT_RANKING",
             "CCOS_ENTERPRISE_DOCUMENT_ENCODER_DIR",
@@ -882,5 +883,164 @@ fn served_lexical_index_extends_once_after_accepted_write_and_restarts_exactly()
     let mut restarted = ServerProcess::spawn(&state, &provider, &token, &public);
     let read = restarted.request(call(5, "acme", "after-restart-new", query()));
     assert_eq!(read["result"]["structuredContent"], *structured);
+    restarted.stop();
+}
+
+#[test]
+fn actual_served_result_json_limit_counts_complete_result_without_truncating() {
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let store =
+        ProviderGenerationStore::initialize(&provider, authority(), config(), &records()).unwrap();
+    drop(store);
+    let state = root.0.join("server");
+    let (token, public) = token();
+    let mut server = ServerProcess::spawn(&state, &provider, &token, &public);
+    let baseline = server.request(call(1, "acme", "json-budget-base", query()));
+    assert_recall(&baseline);
+    let bytes = serde_json::to_vec(&baseline["result"]).unwrap().len();
+    let mut same = query();
+    same["result_max_json_bytes"] = json!(bytes);
+    let exact = server.request(call(2, "acme", "json-budget-exact", same));
+    assert_recall(&exact);
+    assert_eq!(exact["result"], baseline["result"]);
+    let mut small = query();
+    small["result_max_json_bytes"] = json!(bytes - 1);
+    let denied = server.request(call(3, "acme", "json-budget-small", small));
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(denied["result"].get("structuredContent").is_none());
+    assert!(!denied.to_string().contains(&text("active")));
+    let next = server.request(call(4, "acme", "json-budget-next", query()));
+    assert_recall(&next);
+    assert_eq!(next["result"], baseline["result"]);
+    server.stop();
+}
+
+#[test]
+fn operator_provisioned_cost_bounded_route_is_opt_in_and_preserves_verified_output() {
+    const TOOL: &str = "memory.document_recall_cost_bounded";
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let store =
+        ProviderGenerationStore::initialize(&provider, authority(), config(), &records()).unwrap();
+    drop(store);
+    let (token, public) = token();
+    let disabled_state = root.0.join("disabled");
+    let mut disabled = ServerProcess::spawn(&disabled_state, &provider, &token, &public);
+    let mut special = call(
+        1,
+        "acme",
+        "cost-off",
+        json!({"query":"quarterly revenue report","k":8,"result_max_json_bytes":10000}),
+    );
+    special["params"]["name"] = json!(TOOL);
+    let denied = disabled.request(special);
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    disabled.stop();
+
+    let state = root.0.join("enabled");
+    let env = [("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED", "1")];
+    let mut server = ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &env);
+    let listed =
+        server.request(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}));
+    assert!(listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == TOOL));
+    let baseline = server.request(call(2, "acme", "cost-base", query()));
+    assert_recall(&baseline);
+    let mut special = call(
+        3,
+        "acme",
+        "cost-on",
+        json!({"query":"quarterly revenue report","k":8,"result_max_json_bytes":10000}),
+    );
+    special["params"]["name"] = json!(TOOL);
+    let result = server.request(special);
+    assert!(result.get("error").is_none(), "{result}");
+    assert_eq!(result["result"]["structuredContent"]["tool"], TOOL);
+    assert_eq!(
+        result["result"]["structuredContent"]["qpage_variant"],
+        "cost_bounded"
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["items"],
+        baseline["result"]["structuredContent"]["items"]
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["generation"],
+        baseline["result"]["structuredContent"]["generation"]
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["qpage_deferred_items"],
+        0
+    );
+    // Bind model-local IDs to independently pinned authority and text bytes.
+    // The test drives the real stdio result into the A8-compatible rank
+    // consumer; it does not execute the SML reader or claim answer parity.
+    use ccos_enterprise_mcp::sml_a8_result::{LocalDocument, ResultBinding, Route};
+    use sha2::{Digest, Sha256};
+    let projection: [u8; 32] = Sha256::digest(
+        ccos_enterprise_memory::encode_governed_memory_projection(&authority()).unwrap(),
+    )
+    .into();
+    let mapping = vec![LocalDocument {
+        asset_id: "active".into(),
+        local_id: 7,
+        text_sha256: Sha256::digest(text("active").as_bytes()).into(),
+    }];
+    let ordinary = ResultBinding::new(
+        "acme".into(),
+        projection,
+        0,
+        Route::Ordinary,
+        10000,
+        mapping.clone(),
+    )
+    .unwrap();
+    let bounded = ResultBinding::new(
+        "acme".into(),
+        projection,
+        0,
+        Route::CostBounded,
+        10000,
+        mapping,
+    )
+    .unwrap();
+    let a = ordinary
+        .a8_lines(&serde_json::to_vec(&baseline["result"]).unwrap())
+        .unwrap();
+    let b = bounded
+        .a8_lines(&serde_json::to_vec(&result["result"]).unwrap())
+        .unwrap();
+    assert_eq!(a, b);
+    let score = baseline["result"]["structuredContent"]["items"][0]["score"]
+        .as_f64()
+        .unwrap();
+    assert_eq!(b, format!("7 {score}\n.\n"));
+
+    let mut too_small = call(
+        4,
+        "acme",
+        "cost-small",
+        json!({"query":"quarterly revenue report","k":8,"result_max_json_bytes":1}),
+    );
+    too_small["params"]["name"] = json!(TOOL);
+    let denied = server.request(too_small);
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(!denied.to_string().contains(&text("active")));
+    server.stop();
+    let mut restarted =
+        ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &env);
+    let mut again = call(
+        5,
+        "acme",
+        "cost-restart",
+        json!({"query":"quarterly revenue report","k":8,"result_max_json_bytes":10000}),
+    );
+    again["params"]["name"] = json!(TOOL);
+    let restored = restarted.request(again);
+    assert_eq!(restored["result"], result["result"]);
     restarted.stop();
 }

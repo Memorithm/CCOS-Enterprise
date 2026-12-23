@@ -122,6 +122,68 @@ pub fn plan(
     Ok(out)
 }
 
+/// Actual serialized byte cost of one complete candidate. The host must
+/// measure the complete wire envelope separately and recheck the final result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerializedPage {
+    pub id: u64,
+    pub json_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SerializedPageBudget {
+    pub max_json_bytes: u64,
+    pub max_pages: usize,
+    pub max_candidates: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerializedPagePlan {
+    pub selected: Vec<u64>,
+    pub json_bytes: u64,
+    pub deferred: usize,
+}
+
+/// Byte-only specialization of the shared rank-preserving planner. The
+/// internal unit is one count per page, not a language-model token.
+pub fn plan_serialized(
+    registry: &QPageRegistry,
+    policy: &VariantPolicy,
+    ranked: &[SerializedPage],
+    budget: SerializedPageBudget,
+) -> Result<SerializedPagePlan, PlanError> {
+    if ranked.len() > budget.max_candidates {
+        return Err(PlanError::TooManyCandidates {
+            provided: ranked.len(),
+            maximum: budget.max_candidates,
+        });
+    }
+    let pages: Vec<_> = ranked
+        .iter()
+        .map(|p| RankedPage {
+            id: p.id,
+            tokens: 1,
+            bytes: p.json_bytes,
+        })
+        .collect();
+    let result = plan(
+        registry,
+        policy,
+        &pages,
+        PageBudget {
+            max_tokens: u64::MAX,
+            max_bytes: budget.max_json_bytes,
+            max_pages: budget.max_pages,
+            max_candidates: budget.max_candidates,
+        },
+    )?;
+    Ok(SerializedPagePlan {
+        selected: result.selected,
+        json_bytes: result.bytes,
+        deferred: result.deferred,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

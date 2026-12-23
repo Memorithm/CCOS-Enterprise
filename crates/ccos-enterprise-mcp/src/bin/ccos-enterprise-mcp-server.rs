@@ -143,6 +143,11 @@ struct RestoreEvidence<'a> {
     backup_receipt_paths: &'a [PathBuf],
 }
 
+use ccos_enterprise_mcp::governed_qpage_result::{
+    governed_cost_bounded_tool_spec, GOVERNED_COST_BOUNDED_RECALL_TOOL,
+};
+use ccos_enterprise_qpages::AdvancedQPageVariant;
+
 #[derive(Debug, Clone)]
 struct Config {
     audience: String,
@@ -159,6 +164,9 @@ struct Config {
     evidence_roots: Option<(PathBuf, PathBuf)>,
     /// Ranking of the derived `memory.document_recall` index (lexical BM25 unless opted in).
     document_ranker: ccos_enterprise_mcp::DocumentRanker,
+    /// Explicit operator flag for a new deployment only. No silent widening of
+    /// restored authority; read requests still pass the durable variant gate.
+    bootstrap_cost_bounded: bool,
 }
 
 impl Config {
@@ -198,6 +206,15 @@ impl Config {
             _ => return Err("evidence resolution requires both knowledge and source roots and a governed provider".into()),
         };
         let document_ranker = document_ranker_from_env(governed_memory_root.is_some())?;
+        let bootstrap_cost_bounded = match std::env::var("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED") {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok(value) if value == "0" => false,
+            Ok(value) if value == "1" && governed_memory_root.is_some() => true,
+            _ => return Err(
+                "CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED must be 0 or 1 with a governed provider"
+                    .into(),
+            ),
+        };
         let state_dir = PathBuf::from(required_env("CCOS_ENTERPRISE_STATE_DIR")?);
         validate_data_at_rest_profile(
             &tenant,
@@ -229,6 +246,7 @@ impl Config {
             envelope,
             evidence_roots,
             document_ranker,
+            bootstrap_cost_bounded,
         })
     }
 }
@@ -1268,6 +1286,20 @@ impl Server {
         if !deployment.add_tenant(org, &config.tenant, tenant) {
             return Err("configured tenant could not be provisioned".into());
         }
+        if config.bootstrap_cost_bounded {
+            let tenant_id = ccos_enterprise_tenancy::TenantId::validated(&config.tenant)
+                .ok_or("configured cost bounded tenant is not canonical")?;
+            deployment
+                .tenant_mut(&config.tenant)
+                .ok_or("configured tenant missing")?
+                .permit_variant(AdvancedQPageVariant::CostBounded);
+            deployment.activate_variant_governed(
+                &tenant_id,
+                AdvancedQPageVariant::CostBounded,
+                None,
+                now()?,
+            )?;
+        }
         if !deployment.assign(org, actor, ROLE_NAME) {
             return Err("configured actor could not be assigned the DSH memory role".into());
         }
@@ -1293,6 +1325,15 @@ impl Server {
         if tenant.budget.limit != config.token_budget {
             return Err("configured token budget differs from durable tenant ledger".into());
         }
+        if config.bootstrap_cost_bounded
+            && (!tenant.qpages.is_active(AdvancedQPageVariant::CostBounded)
+                || tenant
+                    .variant_policy
+                    .evaluate(AdvancedQPageVariant::CostBounded)
+                    != ccos_enterprise_qpages::policy::ActivationDecision::Allowed)
+        {
+            return Err("cost bounded flag cannot activate an existing tenant; governed policy migration required".into());
+        }
         if !tenant.models.0.contains(&config.model) {
             return Err("configured model is absent from durable tenant allowlist".into());
         }
@@ -1308,12 +1349,19 @@ impl Server {
         identity: &ccos_enterprise_auth::AuthenticatedActor,
         effect: &EffectRecord,
     ) -> Result<(), String> {
-        let already_durable = deployment.audit().any(|record| {
+        if let Some(record) = deployment.audit().find(|record| {
             record.tenant == effect.tenant
                 && record.request_id == effect.request_id
                 && record.outcome.is_forwarded()
-        });
-        if already_durable {
+        }) {
+            if record.tool != effect.tool
+                || record.actor != effect.actor
+                || record.cost != effect.cost_tokens
+            {
+                return Err(
+                    "durable successful effect differs from prior audited admission".into(),
+                );
+            }
             return Ok(());
         }
         let request = GatewayRequest {
@@ -1327,7 +1375,7 @@ impl Server {
             request: &request,
             model: &effect.model,
             cost_tokens: effect.cost_tokens,
-            variant: None,
+            variant: (effect.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL).then_some(AdvancedQPageVariant::CostBounded),
             justification: None,
         }) {
             Outcome::Forwarded | Outcome::Replayed => persist_deployment(store, deployment),
@@ -1617,8 +1665,30 @@ impl Server {
                 "serverInfo": { "name": "ccos-enterprise", "version": env!("CARGO_PKG_VERSION") }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => enterprise_specs(self.governed_memory.is_some())
-                .map(|tools| json!({ "tools": tools })),
+            "tools/list" => {
+                enterprise_specs(self.governed_memory.is_some()).and_then(|mut tools| {
+                    if self.governed_memory.is_some()
+                        && self.config.bootstrap_cost_bounded
+                        && self
+                            .front_door
+                            .deployment()
+                            .tenant_variants(&self.config.tenant)
+                            .is_some_and(|variants| variants.iter().any(|v| v == "CostBounded"))
+                    {
+                        if tools.iter().any(|tool| {
+                            tool.get("name").and_then(Value::as_str)
+                                == Some(GOVERNED_COST_BOUNDED_RECALL_TOOL)
+                        }) {
+                            return Err((
+                                -32000,
+                                "cost bounded capability collides with catalogue".into(),
+                            ));
+                        }
+                        tools.push(governed_cost_bounded_tool_spec());
+                    }
+                    Ok(json!({ "tools": tools }))
+                })
+            }
             "tools/call" => self.call_tool(message.get("params").unwrap_or(&Value::Null)),
             OPERATOR_AUDIT_METHOD => {
                 self.call_operator_audit(message.get("params").unwrap_or(&Value::Null))
@@ -2176,9 +2246,16 @@ impl Server {
         {
             return self.call_governed_mutation(&identity, &request, &meta, &arguments);
         }
+        if request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL && !self.config.bootstrap_cost_bounded
+        {
+            return Ok(tool_error(
+                "CCOS Enterprise cost bounded route is not enabled",
+            ));
+        }
         if [
             ccos_enterprise_mcp::GOVERNED_CONTEXT_TOOL,
             ccos_enterprise_mcp::GOVERNED_DOCUMENT_RECALL_TOOL,
+            GOVERNED_COST_BOUNDED_RECALL_TOOL,
         ]
         .contains(&request.tool.as_str())
             && self.governed_memory.is_some()
@@ -2722,6 +2799,7 @@ mod tests {
             envelope: None,
             evidence_roots: None,
             document_ranker: ccos_enterprise_mcp::DocumentRanker::lexical(),
+            bootstrap_cost_bounded: false,
         }
     }
 
@@ -3470,6 +3548,73 @@ mod tests {
                 ))
                 .unwrap();
             assert_eq!(replay["result"]["structuredContent"]["replayed"], true);
+        }
+        cleanup(&root);
+    }
+
+    #[test]
+    fn cost_bounded_success_marker_must_recheck_durable_variant_and_exact_tool() {
+        let config = test_config("cost-bounded-crash-settlement");
+        let root = config.state_dir.clone();
+        cleanup(&root);
+        let identity = ccos_enterprise_runtime::actor("memorithm", "alice", AuthStrength::Token);
+        let effect = EffectRecord {
+            request_id: "cost-bounded-recovered".into(),
+            tenant: "acme".into(),
+            actor: "alice".into(),
+            tool: GOVERNED_COST_BOUNDED_RECALL_TOOL.into(),
+            model: "deepseek-harness".into(),
+            cost_tokens: 1,
+            state: EffectState::Succeeded,
+            turn_id: None,
+            step_id: None,
+            execution_attempt_id: None,
+            skill_source_sha256: None,
+            output_sha256: Some("known-output".into()),
+            governed_generation: None,
+            governed_asset_id: None,
+            governed_image_sha256: None,
+            governed_purged_assets: None,
+            governed_key_id: None,
+        };
+        for enabled in [false, true] {
+            let mut cfg = config.clone();
+            cfg.governed_memory_root = Some(root.join("provider-not-opened"));
+            cfg.bootstrap_cost_bounded = enabled;
+            let mut deployment = Server::provision(&cfg, "memorithm", "alice").unwrap();
+            let mut store =
+                Store::open(root.join(if enabled { "enabled" } else { "disabled" })).unwrap();
+            store.save_snapshot(&deployment.snapshot()).unwrap();
+            let result =
+                Server::settle_recovered_success(&mut deployment, &mut store, &identity, &effect);
+            if enabled {
+                result.unwrap();
+                assert_eq!(deployment.spent("acme"), Some(1));
+                Server::settle_recovered_success(&mut deployment, &mut store, &identity, &effect)
+                    .unwrap();
+                assert_eq!(deployment.spent("acme"), Some(1));
+                let mut wrong = effect.clone();
+                wrong.tool = ccos_enterprise_mcp::GOVERNED_DOCUMENT_RECALL_TOOL.into();
+                assert!(Server::settle_recovered_success(
+                    &mut deployment,
+                    &mut store,
+                    &identity,
+                    &wrong
+                )
+                .is_err());
+                assert_eq!(deployment.spent("acme"), Some(1));
+            } else {
+                assert!(result.unwrap_err().contains("VariantNotActivated"));
+                assert_eq!(deployment.spent("acme"), Some(0));
+                cfg.bootstrap_cost_bounded = true;
+                assert!(Server::validate_restored_snapshot(
+                    &cfg,
+                    "memorithm",
+                    "alice",
+                    &deployment.snapshot()
+                )
+                .is_err());
+            }
         }
         cleanup(&root);
     }

@@ -1475,80 +1475,131 @@ impl MemoryGraph {
         }
     }
 
-    /// Restore a node from the **COLD tier** into the resident graph — a page-in
-    /// (a swap). The node is marked freshly accessed; if the resident set is at
-    /// capacity, the lowest-scored **other** node is demoted to make room — the
-    /// just-requested node is never the one bounced back out. Any archived edge
-    /// whose other endpoint is resident is re-linked. Returns `true` if the node
-    /// was cold and is now resident. Deterministic (tie-break on id).
-    /// Remonte une entrée **deep-spillée** d'un cran : son corps sérialisé est
-    /// refaulté depuis le blob (vérifié par hachage) et réinséré dans la carte
-    /// `cold`. `false` si le blob manque, a été altéré, ou n'est pas
-    /// désérialisable — un cold-miss, jamais une demi-restauration silencieuse.
-    ///
-    /// Extrait de [`page_in`] pour être réutilisable : ré-héberger une arête chez
-    /// un voisin deep-spillé exige de le ramener d'abord dans `cold`, puisque le
-    /// husk ne porte que l'adjacence et que les arêtes de l'entrée vivent dans le
-    /// blob de son corps.
-    fn fault_in_deep(&mut self, id: &NodeId) -> bool {
-        let Some(husk) = self.deep_get(id) else {
-            return false;
+    /// Prepare a deep-tier body without mutating its index or reclaiming its
+    /// blob. Absence and failed verification are different outcomes.
+    fn read_deep_body(&self, id: &NodeId) -> std::io::Result<Option<(DeepHusk, ColdNode)>> {
+        let Some(index) = self.husk_store.as_ref() else {
+            return Ok(None);
         };
-        let body_hash = husk.body.hash;
-        match self
+        let Some(bytes) = index.get(&id.0)? else {
+            return Ok(None);
+        };
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        let husk: DeepHusk = serde_json::from_slice(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let body = self
             .spill
             .as_ref()
-            .and_then(|cfg| cfg.store.get(&body_hash))
-            .and_then(|s| serde_json::from_str::<ColdNode>(&s).ok())
-        {
-            Some(node) => {
-                if let Some(hs) = self.husk_store.as_mut() {
-                    let _ = hs.delete(&id.0); // the husk leaves the on-disk tier
-                }
-                self.cold.insert(id.clone(), node);
-                // The husk's body blob is now unreferenced — the node is back with
-                // its content folded inline — so reclaim it unless another husk
-                // still shares it. (Without this, page-in orphans the blob: a slow
-                // disk leak no later `remove` can find.)
-                self.release_blob_if_orphan(&body_hash);
-                true
-            }
-            None => false,
+            .and_then(|cfg| cfg.store.get(&husk.body.hash))
+            .ok_or_else(|| invalid("deep body unavailable or invalid"))?;
+        if body.len() != husk.body.len {
+            return Err(invalid("deep body length mismatch"));
         }
+        let node: ColdNode = serde_json::from_str(&body)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if node.node.id != *id
+            || node.spill.is_some()
+            || node
+                .edges
+                .iter()
+                .any(|e| e.source != *id && e.target != *id)
+        {
+            return Err(invalid("deep body does not match its node"));
+        }
+        Ok(Some((husk, node)))
     }
 
+    /// Retire the index record only once its complete verified body is held
+    /// in memory. If the index's write/flush fails after buffering the deletion,
+    /// keep the full cold body and the original blob; return the error.
+    fn install_deep_body(&mut self, id: NodeId, node: ColdNode) -> std::io::Result<()> {
+        let index = self
+            .husk_store
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("deep index became unavailable"))?;
+        let result = index.delete(&id.0);
+        self.cold.insert(id, node);
+        result
+    }
+
+    /// Compatibility wrapper: returns false for a missing node or a failed
+    /// restoration. Use `try_page_in` to distinguish those outcomes.
     pub fn page_in(&mut self, id: &NodeId) -> bool {
-        // A deep-spilled entry lives as a compact husk in `cold_deep`: fault its
-        // whole serialized node back (hash-verified) into the full COLD map first,
-        // then the normal page-in path below runs unchanged. A missing / tampered /
-        // undeserializable body is a cold-miss — never a silent half-restore.
-        if self.deep_contains(id) && !self.fault_in_deep(id) {
-            return false;
-        }
-        // Fault spilled content back from disk (verified by hash). A spilled entry
-        // whose blob is missing/tampered, or whose store has been detached, is a
-        // cold-miss — never a silent empty restore. (A just-restored deep husk has
-        // its content folded inline, so this is a no-op for it.)
-        let spilled_hash = self
+        self.try_page_in(id).unwrap_or(false)
+    }
+
+    /// Restore a cold node, preserving all archived links. Verify the target
+    /// and every direct deep neighbour that must take custody of an archived
+    /// edge before changing their tiers. A read failure is not an absent node.
+    /// No transaction across the entire graph or power-cut durability is claimed.
+    pub fn try_page_in(&mut self, id: &NodeId) -> std::io::Result<bool> {
+        let target = if self.cold.contains_key(id) {
+            None
+        } else {
+            self.read_deep_body(id)?
+        };
+        let Some(entry) = self
             .cold
             .get(id)
-            .and_then(|c| c.spill.as_ref().map(|s| s.hash));
-        if let Some(hash) = spilled_hash {
-            match self.spill.as_ref().and_then(|cfg| cfg.store.get(&hash)) {
-                Some(text) => {
-                    if let Some(entry) = self.cold.get_mut(id) {
-                        entry.node.content = text;
-                        entry.spill = None;
-                    }
-                    // The content blob is now unreferenced by this entry; reclaim it
-                    // unless another cold entry or deep husk shares it.
-                    self.release_blob_if_orphan(&hash);
-                }
-                None => return false,
+            .or_else(|| target.as_ref().map(|(_, node)| node))
+        else {
+            return Ok(false);
+        };
+        let spilled = match &entry.spill {
+            Some(spill) => {
+                let content = self
+                    .spill
+                    .as_ref()
+                    .and_then(|cfg| cfg.store.get(&spill.hash))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "cold content unavailable or invalid",
+                        )
+                    })?;
+                Some((spill.hash, content))
+            }
+            None => None,
+        };
+        let mut prepared = BTreeMap::new();
+        // Preflight direct custody transfers. Do not remove the requested
+        // entry or alter its edges if a necessary neighbour is unreadable.
+        for edge in &entry.edges {
+            let other = if &edge.source == id {
+                &edge.target
+            } else {
+                &edge.source
+            };
+            if other == id
+                || self.nodes.contains_key(other)
+                || self.cold.contains_key(other)
+                || prepared.contains_key(other)
+            {
+                continue;
+            }
+            if let Some(body) = self.read_deep_body(other)? {
+                prepared.insert(other.clone(), body);
             }
         }
+        let mut retired = Vec::new();
+        for (other, (husk, node)) in prepared {
+            self.install_deep_body(other, node)?;
+            retired.push(husk.body.hash);
+        }
+        if let Some((husk, node)) = target {
+            self.install_deep_body(id.clone(), node)?;
+            retired.push(husk.body.hash);
+        }
+        if let Some((hash, content)) = spilled {
+            if let Some(entry) = self.cold.get_mut(id) {
+                entry.node.content = content;
+                entry.spill = None;
+                retired.push(hash);
+            }
+        }
+        self.release_blobs_if_orphans(&retired);
         let Some(mut cold) = self.cold.remove(id) else {
-            return false;
+            return Ok(false);
         };
         cold.node.recency = 1.0;
         cold.node.last_accessed = self.clock;
@@ -1589,20 +1640,6 @@ impl MemoryGraph {
                 if !known {
                     neighbour.edges.push(e);
                 }
-            } else if self.deep_contains(&other) && self.fault_in_deep(&other) {
-                // Far end deep-spilled: it is neither resident nor in `cold`, so
-                // without this it had nowhere to go and was destroyed — measured,
-                // 2 of 4 edges lost on a demote/deep-spill/page-in round trip.
-                // Fault it back one tier so it can take custody of the edge; the
-                // reverse-adjacency entry stays, as for a plain cold neighbour.
-                if let Some(neighbour) = self.cold.get_mut(&other) {
-                    let known = neighbour.edges.iter().any(|x| {
-                        x.source == e.source && x.target == e.target && x.edge_type == e.edge_type
-                    });
-                    if !known {
-                        neighbour.edges.push(e);
-                    }
-                }
             } else {
                 // Neither resident, cold, nor deep-spilled: the far endpoint has
                 // left the graph entirely, so the edge is genuinely stale.
@@ -1634,7 +1671,7 @@ impl MemoryGraph {
         self.enforce_cold_content_budget();
         self.enforce_cold_budget();
         self.enforce_cold_resident_budget();
-        true
+        Ok(true)
     }
 
     /// Number of nodes in the COLD tier (demoted but retrievable via [`page_in`](Self::page_in)) —
@@ -7601,6 +7638,69 @@ mod tests {
             files_after < files_before,
             "removing a deep node reclaimed its blob(s) ({files_before} → {files_after})"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn page_in_preserves_target_and_link_when_deep_neighbour_is_unreadable() {
+        let dir = spill_temp_dir("page-in-neighbour");
+        let mut g = MemoryGraph::new(0.2, 100);
+        let a = NodeId("a".into());
+        let b = NodeId("b".into());
+        g.upsert_node(a.clone(), "a".into(), "a".repeat(200), NodeType::Symbol);
+        g.upsert_node(b.clone(), "b".into(), "b".repeat(200), NodeType::Symbol);
+        g.add_edge(a.clone(), b.clone(), 0.6, EdgeType::DependsOn);
+        g.attach_cold_spill(&dir, usize::MAX).unwrap();
+        g.demote(&a);
+        g.demote(&b);
+        g.set_cold_resident_budget(Some(0));
+        let (_, owner) = g.read_deep_body(&a).unwrap().unwrap();
+        assert_eq!(owner.edges.len(), 1);
+        let hash = g.deep_get(&b).unwrap().body.hash;
+        let path = dir.join(hex32(&hash));
+        let original = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(g.try_page_in(&a).is_err());
+        assert!(!g.page_in(&a));
+        assert!(g.is_deep_spilled(&a));
+        assert!(g.is_deep_spilled(&b));
+        assert!(g.nodes.is_empty());
+        assert_eq!(
+            serde_json::to_vec(&g.read_deep_body(&a).unwrap().unwrap().1.edges).unwrap(),
+            serde_json::to_vec(&owner.edges).unwrap()
+        );
+        std::fs::write(&path, original).unwrap();
+        assert!(g.try_page_in(&a).unwrap());
+        assert!(g.try_page_in(&b).unwrap());
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(g.edges[0].source, a);
+        assert_eq!(g.edges[0].target, b);
+        assert!(!g.try_page_in(&NodeId("unknown".into())).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn checked_page_in_rejects_malformed_or_mismatched_deep_body() {
+        let dir = spill_temp_dir("page-in-invalid");
+        let mut g = cold_region(&dir);
+        g.set_cold_resident_budget(Some(0));
+        let id = NodeId("b".into());
+        let original = g.husk_store.as_ref().unwrap().get(&id.0).unwrap().unwrap();
+        let body = g.deep_get(&id).unwrap().body.hash;
+        let mut malformed = g.deep_get(&id).unwrap();
+        malformed.body.len += 1;
+        let bad_length = serde_json::to_vec(&malformed).unwrap();
+        let other_husk = serde_json::to_vec(&g.deep_get(&NodeId("a".into())).unwrap()).unwrap();
+        for bad in [b"not a husk".to_vec(), bad_length, other_husk] {
+            g.husk_store.as_mut().unwrap().put(&id.0, bad).unwrap();
+            assert!(g.try_page_in(&id).is_err());
+            assert!(g.nodes.is_empty());
+            assert!(!g.cold.contains_key(&id));
+            assert!(g.spill.as_ref().unwrap().store.get(&body).is_some());
+        }
+        g.husk_store.as_mut().unwrap().put(&id.0, original).unwrap();
+        g.max_in_memory_nodes = 100;
+        assert!(g.try_page_in(&id).unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -1719,25 +1719,53 @@ impl MemoryGraph {
     /// blob is deduplicated and integrity-checked on read) and faulted back by
     /// [`page_in`](Self::page_in) on demand. Re-attaching the *same* directory
     /// after a snapshot restore lets previously-spilled stubs fault back in.
-    /// Applies the budget immediately. Errors only if `dir` can't be created.
+    /// Applies the budget after validating and reconciling the derived
+    /// reverse-adjacency index. If the index or a husk cannot be read, keep
+    /// the previous attachment and return an error.
     pub fn attach_cold_spill(
         &mut self,
         dir: impl Into<PathBuf>,
         inline_budget: usize,
     ) -> std::io::Result<()> {
         let dir = dir.into();
-        // Lever 2 husk index, in a *sibling* `<dir>.husks` directory — kept out of the
-        // spill (blob) directory so that stays purely the content-addressed blob store
-        // (the "no orphaned blobs" invariant counts only blobs there).
+        // Flush the existing attachment before opening a second handle, notably
+        // when re-attaching the same directory.
+        self.flush_cold_tier()?;
+        // Never create a second writer handle to the same segment namespace.
+        let same_directory = self.spill.as_ref().is_some_and(|cfg| {
+            cfg.store.dir == dir
+                || std::fs::canonicalize(&cfg.store.dir)
+                    .ok()
+                    .zip(std::fs::canonicalize(&dir).ok())
+                    .is_some_and(|(current, requested)| current == requested)
+        });
+        if same_directory {
+            let husks = self
+                .husk_store
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("attached spill store lacks husk index"))?;
+            let radj = self.radj.as_mut().ok_or_else(|| {
+                std::io::Error::other("attached spill store lacks reverse adjacency")
+            })?;
+            Self::reconcile_radj(&self.cold, husks, radj)?;
+            if let Some(cfg) = self.spill.as_mut() {
+                cfg.inline_budget = inline_budget;
+            }
+            self.enforce_cold_budget();
+            self.enforce_cold_resident_budget();
+            return Ok(());
+        }
         let mut husk_dir = dir.clone().into_os_string();
         husk_dir.push(".husks");
         let husk_store =
             HuskStore::open(PathBuf::from(husk_dir), HUSK_BUFFER_LIMIT, HUSK_CACHE_CAP)?;
-        // Reverse-adjacency index (brick 8), a second sibling directory.
         let mut radj_dir = dir.clone().into_os_string();
         radj_dir.push(".radj");
-        let radj = HuskStore::open(PathBuf::from(radj_dir), HUSK_BUFFER_LIMIT, HUSK_CACHE_CAP)?;
+        let mut radj = HuskStore::open(PathBuf::from(radj_dir), HUSK_BUFFER_LIMIT, HUSK_CACHE_CAP)?;
         let store = ColdSpill::new(dir)?;
+        // Reconcile before publishing the new handles. An unreadable authoritative
+        // husk must not turn a partial scan into a successful adjacency rebuild.
+        Self::reconcile_radj(&self.cold, &husk_store, &mut radj)?;
         let compressor = store.dict().cloned().map(crate::lzss::Compressor::new);
         self.spill = Some(SpillConfig {
             store,
@@ -1746,35 +1774,56 @@ impl MemoryGraph {
         });
         self.husk_store = Some(husk_store);
         self.radj = Some(radj);
-        self.backfill_radj();
         self.enforce_cold_budget();
         self.enforce_cold_resident_budget();
         Ok(())
     }
 
-    /// Seed the reverse-adjacency index from the COLD tier already present at attach
-    /// time (entries demoted before the index existed, or restored from a snapshot),
-    /// so [`cold_neighbours`](Self::cold_neighbours) is correct immediately.
-    fn backfill_radj(&mut self) {
-        let mut edges: Vec<(NodeId, NodeId)> = Vec::new();
-        for (id, c) in &self.cold {
+    /// Build the complete expected adjacency from the authoritative cold records.
+    /// Validate every input before modifying the derived index. Unlink only stale
+    /// index entries, never cold content or a husk.
+    fn reconcile_radj(
+        cold: &BTreeMap<NodeId, ColdNode>,
+        husks: &HuskStore,
+        radj: &mut HuskStore,
+    ) -> std::io::Result<()> {
+        let mut expected = BTreeSet::new();
+        let mut add_pair = |a: &NodeId, b: &NodeId| {
+            expected.insert(format!("{}\u{1f}{}", a.0, b.0));
+            expected.insert(format!("{}\u{1f}{}", b.0, a.0));
+        };
+        for (id, c) in cold {
             for e in &c.edges {
                 let other = if &e.source == id {
                     &e.target
                 } else {
                     &e.source
                 };
-                edges.push((id.clone(), other.clone()));
+                add_pair(id, other);
             }
         }
-        for (id, h) in self.deep_entries() {
-            for o in unpack_adj(&h.adj) {
-                edges.push((id.clone(), NodeId(o.to_owned())));
+        for (key, bytes) in husks.live_entries()? {
+            let husk = serde_json::from_slice::<DeepHusk>(&bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let id = NodeId(key);
+            for other in unpack_adj(&husk.adj) {
+                add_pair(&id, &NodeId(other.to_owned()));
             }
         }
-        for (a, b) in edges {
-            self.radj_add_edge(&a, &b);
+        let existing = radj.live_entries()?;
+        for (key, value) in existing {
+            if expected.remove(&key) {
+                if !value.is_empty() {
+                    radj.put(&key, Vec::new())?;
+                }
+            } else {
+                radj.delete(&key)?;
+            }
         }
+        for key in expected {
+            radj.put(&key, Vec::new())?;
+        }
+        radj.flush()
     }
 
     /// Detach the spill store. Already-spilled entries stay stubbed and become
@@ -7099,6 +7148,57 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attach_reconciles_reverse_adjacency_before_publishing() {
+        let dir = spill_temp_dir("radj-attach-reconcile");
+        let mut g = cold_region(&dir);
+        g.set_cold_resident_budget(Some(0));
+        let a = NodeId("a".into());
+        let d = NodeId("d".into());
+        let expected = reference_cold_neighbours(&g, &a);
+        assert!(!expected.contains(&d));
+        g.radj_add_edge(&a, &d);
+        assert!(g.cold_neighbours(&a).contains(&d));
+        // Reattach the same directory with a buffered derived-index update.
+        g.attach_cold_spill(&dir, usize::MAX).unwrap();
+        assert_eq!(g.cold_neighbours(&a), expected);
+        g.flush_cold_tier().unwrap();
+        drop(g);
+        let mut reopened = MemoryGraph::new(0.2, 100);
+        reopened.attach_cold_spill(&dir, usize::MAX).unwrap();
+        assert_eq!(reopened.cold_neighbours(&a), expected);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn attach_rejects_incomplete_husk_population_and_keeps_previous_store() {
+        let dir = spill_temp_dir("radj-attach-old");
+        let bad = spill_temp_dir("radj-attach-invalid");
+        let mut source = cold_region(&bad);
+        source.set_cold_resident_budget(Some(0));
+        source
+            .husk_store
+            .as_mut()
+            .unwrap()
+            .put("invalid-fixture", b"invalid JSON".to_vec())
+            .unwrap();
+        source.flush_cold_tier().unwrap();
+        drop(source);
+        let mut g = cold_region(&dir);
+        g.set_cold_resident_budget(Some(0));
+        let a = NodeId("a".into());
+        let expected = g.cold_neighbours(&a);
+        assert!(g.attach_cold_spill(&bad, usize::MAX).is_err());
+        assert_eq!(g.spill.as_ref().unwrap().store.dir, dir);
+        assert_eq!(g.cold_neighbours(&a), expected);
+        assert!(g.is_deep_spilled(&a));
+        let mut fresh = MemoryGraph::new(0.2, 100);
+        assert!(fresh.attach_cold_spill(&bad, usize::MAX).is_err());
+        assert!(!fresh.has_cold_spill());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&bad).ok();
     }
 
     #[test]

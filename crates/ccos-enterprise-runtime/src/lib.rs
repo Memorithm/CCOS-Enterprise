@@ -1911,6 +1911,27 @@ impl Deployment {
         })
     }
 
+    /// Plan only already-admitted serialized page costs, with the current
+    /// tenant-owned registry and policy. This does not read or authorize any
+    /// page. A consumer must first call the composed gateway admission and
+    /// validate the exact serialized response against its actual limit.
+    pub fn plan_serialized_qpages(
+        &self,
+        tenant: &TenantId,
+        pages: &[ccos_enterprise_qpages::budget::SerializedPage],
+        budget: ccos_enterprise_qpages::budget::SerializedPageBudget,
+    ) -> Result<
+        ccos_enterprise_qpages::budget::SerializedPagePlan,
+        ccos_enterprise_qpages::budget::PlanError,
+    > {
+        use ccos_enterprise_qpages::budget::{plan_serialized, PlanError};
+        let state = self
+            .tenants
+            .get(tenant)
+            .ok_or(PlanError::VariantNotAdmitted)?;
+        plan_serialized(&state.qpages, &state.variant_policy, pages, budget)
+    }
+
     /// The tenant's active model: the single model the deployment governs
     /// calls against. `None` when no model has been selected.
     pub fn tenant_active_model(&self, tenant: &TenantId) -> Option<String> {

@@ -5,6 +5,10 @@
 //! governance settlement. It owns no independent authorization state.
 
 use super::*;
+use ccos_enterprise_mcp::governed_context_tool::ResultJsonLimit;
+use ccos_enterprise_mcp::governed_qpage_result::{
+    pack_governed_cost_bounded_result, GOVERNED_COST_BOUNDED_RECALL_TOOL,
+};
 use ccos_enterprise_mcp::{
     parse_document_recall_arguments, DocumentRanker, DocumentRecallArguments, ServedDocumentMemory,
     ServedIndexMut, GOVERNED_CONTEXT_TOOL, GOVERNED_DOCUMENT_RECALL_TOOL,
@@ -14,12 +18,14 @@ use ccos_enterprise_memory::{
     MemoryRecallBudget, MemorySpace, MemoryValidationState,
 };
 use ccos_enterprise_provider_adapter::generation::ProviderGenerationStore;
+use ccos_enterprise_qpages::AdvancedQPageVariant;
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 
 struct GovernedContextArguments {
     embedding: Vec<f32>,
     recall_budget: MemoryRecallBudget,
     context_budget: MemoryContextBudget,
+    result_json_limit: Option<ResultJsonLimit>,
 }
 
 /// Validated arguments for one of the two governed read tools sharing this seam.
@@ -72,7 +78,8 @@ impl Server {
         meta: &Meta,
         arguments: &Value,
     ) -> Result<Value, (i64, String)> {
-        let parsed = if request.tool == GOVERNED_DOCUMENT_RECALL_TOOL {
+        let cost_bounded = request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL;
+        let parsed = if request.tool == GOVERNED_DOCUMENT_RECALL_TOOL || cost_bounded {
             GovernedRead::DocumentRecall(
                 parse_document_recall_arguments(arguments)
                     .map_err(|error| (-32602, error.to_string()))?,
@@ -80,6 +87,14 @@ impl Server {
         } else {
             GovernedRead::Context(parse_arguments(arguments).map_err(|error| (-32602, error))?)
         };
+        if cost_bounded
+            && !matches!(&parsed, GovernedRead::DocumentRecall(args) if args.result_json_limit.is_some())
+        {
+            return Err((
+                -32602,
+                "cost bounded document recall requires result_max_json_bytes".into(),
+            ));
+        }
         let checkpoint = DeploymentCheckpoint::capture(self.front_door.deployment());
         let execution = DispatchExecution::new(
             meta.turn_id.clone(),
@@ -93,7 +108,7 @@ impl Server {
             request,
             model: &meta.model,
             cost_tokens: self.config.call_cost_tokens,
-            variant: None,
+            variant: cost_bounded.then_some(AdvancedQPageVariant::CostBounded),
             justification: None,
         }) {
             Outcome::Forwarded => {
@@ -350,7 +365,7 @@ impl Server {
                 })
             })
             .collect();
-        Ok(json!({
+        let result = json!({
             "content": [{
                 "type": "text",
                 "text": format!(
@@ -371,7 +386,11 @@ impl Server {
                 "projection_sha256": assembly.projection_sha256_hex(),
                 "items": items
             }
-        }))
+        });
+        if let Some(limit) = parsed.result_json_limit {
+            limit.check(&result)?;
+        }
+        Ok(result)
     }
 }
 
@@ -454,6 +473,19 @@ impl Server {
         let mut result = ccos_enterprise_mcp::document_recall_result(&assembly);
         result["structuredContent"]["generation"] = json!(store.generation());
         index.memory.annotate(&mut result);
+        if request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL {
+            return pack_governed_cost_bounded_result(
+                self.front_door.deployment(),
+                &tenant,
+                result,
+                parsed
+                    .result_json_limit
+                    .ok_or("missing cost bounded limit")?,
+            );
+        }
+        if let Some(limit) = parsed.result_json_limit {
+            limit.check(&result)?;
+        }
         Ok(result)
     }
 }
@@ -469,6 +501,7 @@ fn parse_arguments(arguments: &Value) -> Result<GovernedContextArguments, String
         "recall_max_payload_bytes",
         "context_max_items",
         "context_max_payload_bytes",
+        "result_max_json_bytes",
     ];
     if object.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
         return Err("memory.context contains an unknown argument".into());
@@ -509,6 +542,7 @@ fn parse_arguments(arguments: &Value) -> Result<GovernedContextArguments, String
         embedding,
         recall_budget: MemoryRecallBudget::new(recall_items, recall_shortlist, recall_payload)
             .map_err(|error| error.to_string())?,
+        result_json_limit: ResultJsonLimit::parse(object.get("result_max_json_bytes"))?,
         context_budget: MemoryContextBudget::new(context_items, context_payload)
             .map_err(|error| error.to_string())?,
     })

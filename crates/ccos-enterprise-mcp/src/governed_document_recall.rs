@@ -18,6 +18,11 @@
 //! generation (`RecoveredGovernedMemory::rebuild_document_index`), lexical-only unless the
 //! operator injected a CPU encoder (see [`crate::document_ranking`]).
 
+use crate::governed_context_tool::{ResultJsonLimit, MAX_RESULT_JSON_BYTES};
+use crate::governed_qpage_result::{
+    pack_governed_cost_bounded_result, GOVERNED_COST_BOUNDED_RECALL_TOOL,
+};
+use ccos_enterprise_qpages::AdvancedQPageVariant;
 use std::fmt;
 
 use ccos_core::retrieval::Encoder;
@@ -45,6 +50,10 @@ pub fn govern_governed_document_recall(deployment: &mut Deployment) {
         GOVERNED_DOCUMENT_RECALL_TOOL,
         GOVERNED_DOCUMENT_RECALL_PERMISSION,
     );
+    deployment.govern_tool(
+        GOVERNED_COST_BOUNDED_RECALL_TOOL,
+        GOVERNED_DOCUMENT_RECALL_PERMISSION,
+    );
 }
 
 /// MCP schema. The client supplies only text and ceilings: no spaces, no tenant, no policy.
@@ -60,7 +69,8 @@ pub fn governed_document_recall_tool_spec() -> Value {
                 "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_BYTES },
                 "k": { "type": "integer", "minimum": 1, "maximum": MAX_K },
                 "context_max_items": { "type": "integer", "minimum": 1, "maximum": 256 },
-                "context_max_payload_bytes": { "type": "integer", "minimum": 1, "maximum": 4194304 }
+                "context_max_payload_bytes": { "type": "integer", "minimum": 1, "maximum": 4194304 },
+                "result_max_json_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_RESULT_JSON_BYTES }
             }
         }
     })
@@ -78,6 +88,7 @@ pub enum DocumentRecallError {
     Index(DocumentMemoryError),
     RecallAdmission(GovernedRecallGateError),
     Context(MemoryContextError),
+    ResultBudget(String),
 }
 
 impl fmt::Display for DocumentRecallError {
@@ -95,6 +106,7 @@ impl fmt::Display for DocumentRecallError {
             Self::Index(e) => write!(f, "document recall failed: {e}"),
             Self::RecallAdmission(e) => write!(f, "governed recall admission failed: {e}"),
             Self::Context(e) => write!(f, "governed context assembly failed: {e}"),
+            Self::ResultBudget(e) => write!(f, "governed result budget failed: {e}"),
         }
     }
 }
@@ -107,6 +119,7 @@ pub struct DocumentRecallArguments {
     pub query: String,
     pub k: usize,
     pub context_budget: MemoryContextBudget,
+    pub result_json_limit: Option<ResultJsonLimit>,
 }
 
 pub fn parse_document_recall_arguments(
@@ -121,6 +134,7 @@ pub fn parse_document_recall_arguments(
         "k",
         "context_max_items",
         "context_max_payload_bytes",
+        "result_max_json_bytes",
     ];
     if object.keys().any(|k| !ALLOWED.contains(&k.as_str())) {
         return Err(bad("unknown argument"));
@@ -148,6 +162,8 @@ pub fn parse_document_recall_arguments(
     Ok(DocumentRecallArguments {
         query: query.to_string(),
         k,
+        result_json_limit: ResultJsonLimit::parse(object.get("result_max_json_bytes"))
+            .map_err(DocumentRecallError::InvalidArguments)?,
         context_budget: MemoryContextBudget::new(items, bytes)
             .map_err(|e| DocumentRecallError::InvalidArguments(e.to_string()))?,
     })
@@ -213,13 +229,32 @@ pub fn serve_document_recall<E: Encoder, F: Fn() -> E, S: IngestScorer>(
     projection: &GovernedMemoryProjection,
     arguments: &Value,
 ) -> Result<Value, DocumentRecallError> {
-    if call.request.tool != GOVERNED_DOCUMENT_RECALL_TOOL {
+    let cost_bounded = call.request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL;
+    if call.request.tool != GOVERNED_DOCUMENT_RECALL_TOOL && !cost_bounded {
         return Err(DocumentRecallError::InvalidArguments(
             "request tool is not memory.document_recall".into(),
         ));
     }
     let parsed = parse_document_recall_arguments(arguments)?;
+    if cost_bounded
+        && (parsed.result_json_limit.is_none()
+            || call
+                .variant
+                .is_some_and(|v| v != AdvancedQPageVariant::CostBounded))
+    {
+        return Err(DocumentRecallError::InvalidArguments(
+            "cost bounded route requires result_max_json_bytes and the fixed variant".into(),
+        ));
+    }
     let request_tenant = call.request.tenant.clone();
+    let call = if cost_bounded {
+        Call {
+            variant: Some(AdvancedQPageVariant::CostBounded),
+            ..call
+        }
+    } else {
+        call
+    };
     match deployment.admit(call) {
         Outcome::Forwarded => {}
         Outcome::Replayed => return Err(DocumentRecallError::Replayed),
@@ -236,7 +271,24 @@ pub fn serve_document_recall<E: Encoder, F: Fn() -> E, S: IngestScorer>(
         parsed.k,
         parsed.context_budget,
     )?;
-    Ok(document_recall_result(&assembly))
+    let result = document_recall_result(&assembly);
+    if cost_bounded {
+        return pack_governed_cost_bounded_result(
+            deployment,
+            &tenant,
+            result,
+            parsed.result_json_limit.ok_or_else(|| {
+                DocumentRecallError::InvalidArguments("missing cost bounded limit".into())
+            })?,
+        )
+        .map_err(DocumentRecallError::ResultBudget);
+    }
+    if let Some(limit) = parsed.result_json_limit {
+        limit
+            .check(&result)
+            .map_err(DocumentRecallError::ResultBudget)?;
+    }
+    Ok(result)
 }
 
 /// MCP `tools/call` result shape (content + structuredContent).

@@ -65,6 +65,8 @@ pub use governed_document_recall::{
 };
 pub mod governed_evidence_tool;
 pub mod governed_purge_tool;
+pub mod governed_qpage_result;
+pub mod sml_a8_result;
 pub use governed_purge_tool::{
     govern_governed_purge, governed_key_rotate_tool_spec, governed_purge_tool_spec,
     GOVERNED_KEY_ROTATE_PERMISSION, GOVERNED_KEY_ROTATE_TOOL, GOVERNED_PURGE_PERMISSION,

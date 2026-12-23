@@ -1959,6 +1959,20 @@ impl Deployment {
         })
     }
 
+    /// Snapshot of the existing policy for an explicitly pinned development
+    /// journal. This does not grant authorization or allow policy mutation.
+    /// The hosted request must still pass the current policy and RBAC gates.
+    pub fn connection_policy_snapshot(
+        &self,
+        tenant: &TenantId,
+    ) -> Option<(QPageRegistry, ccos_enterprise_qpages::policy::VariantPolicy)> {
+        if !self.connection_policy_active(tenant) {
+            return None;
+        }
+        let state = self.tenants.get(tenant)?;
+        Some((state.qpages.clone(), state.variant_policy.clone()))
+    }
+
     pub fn qpage_variant_active(&self, tenant: &TenantId, variant: AdvancedQPageVariant) -> bool {
         use ccos_enterprise_qpages::policy::ActivationDecision;
         self.tenants.get(tenant).is_some_and(|state| {

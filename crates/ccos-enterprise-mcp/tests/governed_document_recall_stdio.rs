@@ -176,7 +176,10 @@ impl ServerProcess {
             .env_remove("CCOS_ENTERPRISE_CONNECTION_CATALOG")
             .env_remove("CCOS_ENTERPRISE_CONNECTION_CATALOG_SHA256")
             .env_remove("CCOS_ENTERPRISE_CONNECTION_CHECKPOINT_SHA256")
-            .env_remove("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT");
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT")
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_JOURNAL_ROOT")
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_JOURNAL_HEAD")
+            .env_remove("CCOS_ENTERPRISE_SEGMENTED_PROVIDER");
         for name in [
             "CCOS_ENTERPRISE_DOCUMENT_RANKING",
             "CCOS_ENTERPRISE_DOCUMENT_ENCODER_DIR",
@@ -1310,7 +1313,7 @@ fn governed_connection_routes_are_opt_in_and_keep_exact_generation_and_source_au
         valid_until: Some(100),
         tier,
         proof: source_proof_pin(name, sha(name), [family; 32]),
-        body_sha256: [20; 32],
+        body_sha256: Sha256::digest([20u8; 128]).into(),
         body_bytes: 128,
         priority: 5,
         approval: [90; 32],
@@ -1498,12 +1501,277 @@ fn governed_connection_routes_are_opt_in_and_keep_exact_generation_and_source_au
     let repeated = restart.request(request(7, DORMANT_CONNECTIONS_TOOL));
     assert_eq!(dormant["result"], repeated["result"]);
     restart.stop();
+    let population = records();
+    #[cfg(unix)]
+    let mut population = population;
+    #[cfg(unix)]
+    {
+        use ccos_enterprise_mcp::connection_store::Store;
+        use ccos_enterprise_qpages::{
+            connections::{Authority, Limits, Query, WakeApproval, WakeCommit},
+            policy::VariantPolicy,
+            AdvancedQPageVariant, QPageRegistry,
+        };
+        use std::{collections::BTreeSet, os::unix::fs::DirBuilderExt};
+        // Explicit privileged fixture. The runtime cannot publish a link or
+        // supply its own selector; only the operator owns this directory.
+        let journal_path = root.0.join("connection-journal");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal_path)
+            .unwrap();
+        let journal_path = std::fs::canonicalize(journal_path).unwrap();
+        let mut registry = QPageRegistry::default();
+        let mut policy = VariantPolicy::default();
+        for variant in [
+            AdvancedQPageVariant::Hierarchical,
+            AdvancedQPageVariant::TemporalWindowed,
+        ] {
+            registry.activate(variant);
+            policy.permit(variant);
+        }
+        let proofs = BTreeSet::from([active_proof]);
+        let auth = Authority {
+            scope,
+            proofs: &proofs,
+        };
+        let mut journal =
+            Store::initialize(&journal_path, &registry, &policy, scope, snapshot.clone()).unwrap();
+        let old_head = journal.head().unwrap();
+        let body = journal.put_body(&[20u8; 128]).unwrap();
+        let query = Query {
+            scope,
+            from: 1,
+            known_at: 10,
+            valid_at: 10,
+            limits: Limits {
+                max_candidates: 8,
+                max_returned: 8,
+                max_body_bytes: 4096,
+            },
+        };
+        let ticket = journal
+            .index()
+            .unwrap()
+            .stage_wake(&registry, &policy, query, &auth, 2, [91; 32])
+            .unwrap();
+        let commit = WakeCommit {
+            body,
+            approval: WakeApproval {
+                ticket,
+                receipt: [92; 32],
+            },
+            recorded_at: 11,
+            effective_at: 11,
+        };
+        let head = journal
+            .publish_wake(&registry, &policy, &auth, old_head, ticket, commit)
+            .unwrap();
+        let mut recovered_snapshot = journal.index().unwrap().snapshot();
+        drop(journal);
+        let head_json = serde_json::to_string(&head).unwrap();
+        let old_json = serde_json::to_string(&old_head).unwrap();
+        let mut enabled = env.to_vec();
+        enabled.extend([
+            (
+                "CCOS_ENTERPRISE_CONNECTION_JOURNAL_ROOT",
+                journal_path.to_str().unwrap(),
+            ),
+            (
+                "CCOS_ENTERPRISE_CONNECTION_JOURNAL_HEAD",
+                head_json.as_str(),
+            ),
+            ("CCOS_ENTERPRISE_SEGMENTED_PROVIDER", "1"),
+        ]);
+        let mut current_request = request(301, ACTIVE_CONNECTIONS_TOOL);
+        current_request["params"]["arguments"]["known_at"] = json!(11);
+        current_request["params"]["arguments"]["valid_at"] = json!(11);
+        let mut with_journal =
+            ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &enabled);
+        let resumed = with_journal.request(current_request);
+        assert_eq!(extract_ids(&resumed), [1, 2]);
+        assert_eq!(resumed["result"]["structuredContent"]["journal_epoch"], 5);
+        assert_eq!(
+            resumed["result"]["structuredContent"]["journal_tail_sha256"],
+            json!(head.tail)
+        );
+        let old = with_journal.request(request(302, HISTORICAL_CONNECTIONS_TOOL));
+        assert_eq!(extract_ids(&old), [1, 2]);
+        assert_eq!(
+            old["result"]["structuredContent"]["links"][1]["tier"],
+            "secondary"
+        );
+        with_journal.stop();
+        let mut stale = enabled.clone();
+        stale.last_mut().unwrap().1 = old_json.as_str();
+        assert!(
+            !ServerProcess::command(&state, &provider, &token, &public, &stale)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut reopened =
+            ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &enabled);
+        let mut current_request = request(303, ACTIVE_CONNECTIONS_TOOL);
+        current_request["params"]["arguments"]["known_at"] = json!(11);
+        current_request["params"]["arguments"]["valid_at"] = json!(11);
+        assert_eq!(
+            reopened.request(current_request)["result"],
+            resumed["result"]
+        );
+        // A benign provider write invalidates the old pairing immediately,
+        // even though the source that justified the relationship still exists.
+        let mut write = call(
+            304,
+            "acme",
+            "e6-unrelated",
+            json!({
+                "asset_id":"e6-unrelated","evidence_ref":"audit:e6-unrelated",
+                "embedding":[1.0,0.0],"payload_bytes":b"unrelated auxiliary observation".as_slice()
+            }),
+        );
+        write["params"]["name"] = json!("memory.evidence.write");
+        let accepted = reopened.request(write);
+        let selector: Value =
+            serde_json::from_slice(&std::fs::read(provider.join("provider-current.json")).unwrap())
+                .unwrap();
+        assert_eq!(selector["version"], 3);
+        assert_eq!(
+            selector["append_chain"]["segments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            accepted["result"]["structuredContent"]["generation"], 1,
+            "{accepted}"
+        );
+        let mut after_append = request(305, ACTIVE_CONNECTIONS_TOOL);
+        after_append["params"]["arguments"]["known_at"] = json!(11);
+        after_append["params"]["arguments"]["valid_at"] = json!(11);
+        assert_eq!(reopened.request(after_append)["result"]["isError"], true);
+        reopened.stop();
+        let mut stale = enabled.clone();
+        stale.last_mut().unwrap().1 = old_json.as_str();
+        assert!(
+            !ServerProcess::command(&state, &provider, &token, &public, &stale)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let provider_now =
+            ProviderGenerationStore::open(&provider, TenantId::validated("acme").unwrap()).unwrap();
+        projection = provider_now.governance().clone();
+        population.push(RecoveryRecord {
+            asset_id: id("e6-unrelated"),
+            embedding: vec![1.0, 0.0],
+            payload: b"unrelated auxiliary observation".to_vec(),
+            forgotten: false,
+        });
+        let new_scope = Scope {
+            provider_generation: provider_now.generation(),
+            provider_image: provider_now.recovered().digest(),
+            projection: Sha256::digest(
+                ccos_enterprise_memory::encode_governed_memory_projection(
+                    provider_now.governance(),
+                )
+                .unwrap(),
+            )
+            .into(),
+            ..scope
+        };
+        drop(provider_now);
+        recovered_snapshot.scope = new_scope;
+        let new_catalog=serde_json::to_vec(&json!({"schema_version":1,"snapshot":recovered_snapshot,"sources":[source("active",31),source("quarantined",32),source("offloadout",33)],"advanced":advanced})).unwrap();
+        let new_catalog_path = root.0.join("connections-rebound.json");
+        std::fs::write(&new_catalog_path, &new_catalog).unwrap();
+        let new_catalog_hash = hex(Sha256::digest(&new_catalog).into());
+        let new_journal_path = root.0.join("connection-journal-rebound");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&new_journal_path)
+            .unwrap();
+        let new_journal_path = std::fs::canonicalize(new_journal_path).unwrap();
+        let mut new_journal = Store::initialize(
+            &new_journal_path,
+            &registry,
+            &policy,
+            new_scope,
+            recovered_snapshot,
+        )
+        .unwrap();
+        let new_head = new_journal.head().unwrap();
+        let new_authority = Authority {
+            scope: new_scope,
+            proofs: &proofs,
+        };
+        new_journal.put_body(&[20u8; 128]).unwrap();
+        assert!(new_journal
+            .publish_wake(&registry, &policy, &new_authority, new_head, ticket, commit)
+            .is_err());
+        let lost_proof = BTreeSet::new();
+        assert!(new_journal
+            .publish_wake(
+                &registry,
+                &policy,
+                &Authority {
+                    scope: new_scope,
+                    proofs: &lost_proof
+                },
+                new_head,
+                ticket,
+                commit
+            )
+            .is_err());
+        drop(new_journal);
+        let new_json = serde_json::to_string(&new_head).unwrap();
+        let mut new_env = enabled;
+        new_env[0].1 = new_catalog_path.to_str().unwrap();
+        new_env[1].1 = new_catalog_hash.as_str();
+        new_env[5].1 = new_journal_path.to_str().unwrap();
+        new_env[6].1 = new_json.as_str();
+        let mut now =
+            ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &new_env);
+        let mut q = request(306, ACTIVE_CONNECTIONS_TOOL);
+        q["params"]["arguments"]["known_at"] = json!(11);
+        q["params"]["arguments"]["valid_at"] = json!(11);
+        let result = now.request(q);
+        assert_eq!(extract_ids(&result), [1, 2]);
+        assert_eq!(
+            result["result"]["structuredContent"]["provider_generation"],
+            1
+        );
+        assert_eq!(result["result"]["structuredContent"]["journal_epoch"], 5);
+        now.stop();
+        // Corrupt the current pinned base, not an already-stale provider pair.
+        let base = std::fs::read_dir(&new_journal_path)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("base-")
+            })
+            .unwrap();
+        std::fs::remove_file(base).unwrap();
+        assert!(
+            !ServerProcess::command(&state, &provider, &token, &public, &new_env)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
     // Advancing the actual provider invalidates the operator-pinned catalog.
     let store =
         ProviderGenerationStore::open(&provider, TenantId::validated("acme").unwrap()).unwrap();
     let mut newer = projection;
     newer.graph.invalidate(&id("active")).unwrap();
-    let newer_store = store.advance(newer, config(), &records()).unwrap();
+    let newer_store = store.advance(newer, config(), &population).unwrap();
     snapshot.scope.provider_generation = newer_store.generation();
     snapshot.scope.provider_image = newer_store.recovered().digest();
     snapshot.scope.projection = Sha256::digest(
@@ -1545,4 +1813,207 @@ fn governed_connection_routes_are_opt_in_and_keep_exact_generation_and_source_au
             .any(|t| t["name"] == tool));
     }
     current.stop();
+}
+
+#[test]
+fn segmented_provider_append_matches_logical_image_and_existing_purge_compacts_chain() {
+    use ccos_enterprise_provider_adapter::recovery::RecoveryImage;
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let mut projection = authority();
+    let mut population = records();
+    let mut store =
+        ProviderGenerationStore::initialize(&provider, projection.clone(), config(), &population)
+            .unwrap();
+    store.enable_segmented_append().unwrap();
+    for i in 0..3 {
+        let name = format!("segmented-{i}");
+        let asset = id(&name);
+        projection
+            .graph
+            .register(
+                MemoryAssetDescriptor::new(
+                    asset.clone(),
+                    MemorySpace::Tenant,
+                    MemoryStratum::Evidence,
+                    MemoryLineage::root([MemoryEvidenceRef::new(format!("audit:{name}")).unwrap()])
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        projection
+            .trust
+            .insert(asset.clone(), MemoryTrustMetadata::unverified(1));
+        population.push(RecoveryRecord {
+            asset_id: asset,
+            embedding: vec![1.0, -0.0],
+            payload: vec![b'C' + i as u8; 4096],
+            forgotten: false,
+        });
+        let oracle = RecoveryImage::capture(&projection, config(), &population).unwrap();
+        store = store
+            .advance(projection.clone(), config(), &population)
+            .unwrap();
+        assert_eq!(store.recovered().digest(), oracle.digest());
+        let selector: Value =
+            serde_json::from_slice(&std::fs::read(provider.join("provider-current.json")).unwrap())
+                .unwrap();
+        assert_eq!(selector["version"], 3);
+        assert_eq!(
+            selector["append_chain"]["segments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            i + 1
+        );
+        let delta = std::fs::read(
+            provider
+                .join("provider-generations")
+                .join(selector["image_file"].as_str().unwrap()),
+        )
+        .unwrap();
+        assert!(delta.len() < oracle.as_bytes().len());
+    }
+    let final_digest = store.recovered().digest();
+    let selector: Value =
+        serde_json::from_slice(&std::fs::read(provider.join("provider-current.json")).unwrap())
+            .unwrap();
+    let delta_path = provider
+        .join("provider-generations")
+        .join(selector["image_file"].as_str().unwrap());
+    drop(store);
+    let exact = std::fs::read(&delta_path).unwrap();
+    let mut changed = exact.clone();
+    changed[0] ^= 1;
+    std::fs::write(&delta_path, changed).unwrap();
+    let tenant = TenantId::validated("acme").unwrap();
+    assert!(ProviderGenerationStore::open(&provider, tenant.clone()).is_err());
+    std::fs::write(&delta_path, exact).unwrap();
+    let mut store = ProviderGenerationStore::open(&provider, tenant.clone()).unwrap();
+    assert_eq!(store.recovered().digest(), final_digest);
+    store.enable_segmented_append().unwrap();
+    let purge = store.prepare_purge(&tenant, id("segmented-1")).unwrap();
+    let (store, receipt) = store.commit_prepared_purge(purge).unwrap();
+    assert!(store.matches_purge_receipt(&receipt));
+    let selector: Value =
+        serde_json::from_slice(&std::fs::read(provider.join("provider-current.json")).unwrap())
+            .unwrap();
+    assert_eq!(selector["version"], 2);
+    assert!(selector.get("append_chain").is_none());
+    assert_eq!(
+        std::fs::read_dir(provider.join("provider-generations"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(provider.join("governance-generations"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let digest = store.recovered().digest();
+    drop(store);
+    let reopened = ProviderGenerationStore::open(&provider, tenant).unwrap();
+    assert_eq!(reopened.recovered().digest(), digest);
+}
+
+#[test]
+fn a8_worker_fixed_roster_reaches_actual_governed_read_and_matches_off_on() {
+    use sha2::{Digest, Sha256};
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let store =
+        ProviderGenerationStore::initialize(&provider, authority(), config(), &records()).unwrap();
+    let projection: [u8; 32] = Sha256::digest(
+        ccos_enterprise_memory::encode_governed_memory_projection(store.governance()).unwrap(),
+    )
+    .into();
+    drop(store);
+    let server_exe = Path::new(env!("CARGO_BIN_EXE_ccos-enterprise-mcp-server"));
+    let worker_exe = env!("CARGO_BIN_EXE_ccos-sml-a8-worker");
+    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let server_hash = hex(Sha256::digest(std::fs::read(server_exe).unwrap()).into());
+    let (token, public) = token();
+    for (arm, cost) in [(0, false), (1, true)] {
+        let args = if cost {
+            json!({"query":"quarterly active","k":16,"context_max_items":16,"context_max_payload_bytes":1048576,"result_max_json_bytes":16384})
+        } else {
+            json!({"query":"quarterly active","k":16,"context_max_items":16,"context_max_payload_bytes":1048576})
+        };
+        let env = [("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED", "1")];
+        let mut baseline = ServerProcess::spawn_with_env(
+            &root.0.join(format!("base-{arm}")),
+            &provider,
+            &token,
+            &public,
+            None,
+            &env,
+        );
+        let mut req = call(1, "acme", "reference", args);
+        if cost {
+            req["params"]["name"] = json!(
+                ccos_enterprise_mcp::governed_qpage_result::GOVERNED_COST_BOUNDED_RECALL_TOOL
+            );
+        }
+        let result = baseline.request(req);
+        assert_ne!(result["result"]["isError"], true, "{result}");
+        let score = result["result"]["structuredContent"]["items"][0]["score"]
+            .as_f64()
+            .unwrap();
+        baseline.stop();
+        let manifest=serde_json::to_vec(&json!({"schema_version":1,"tenant":"acme","actor":"alice","agent":"agent-1","host":"deepseek-harness","profile":"test","session":format!("a8-fixture-{arm}"),"model":"deepseek-harness","generation":0,"projection":projection,"cost_bounded":cost,"max_result_bytes":16384,"documents":[{"asset_id":"active","local_id":7,"text":text("active")}]})).unwrap();
+        let manifest_path = root.0.join(format!("manifest-{arm}.json"));
+        std::fs::write(&manifest_path, &manifest).unwrap();
+        let manifest_hash = hex(Sha256::digest(&manifest).into());
+        let build_command = |state: &Path| {
+            let configured = ServerProcess::command(state, &provider, &token, &public, &env);
+            let mut worker = Command::new(worker_exe);
+            for (name, value) in configured.get_envs() {
+                if let Some(value) = value {
+                    worker.env(name, value);
+                } else {
+                    worker.env_remove(name);
+                }
+            }
+            worker
+                .env("CCOS_SML_A8_MANIFEST", &manifest_path)
+                .env("CCOS_SML_A8_MANIFEST_SHA256", &manifest_hash)
+                .env("CCOS_SML_A8_SERVER_SHA256", &server_hash)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            worker
+        };
+        let mut worker = build_command(&root.0.join(format!("worker-{arm}")))
+            .spawn()
+            .unwrap();
+        worker
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"1\t4\tquarterly active\nactive 7 4 1\nquarterly 7 4 1\n\n")
+            .unwrap();
+        let output = worker.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let got = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(got, format!("7 {score}\n.\n"));
+        let mut mismatch = build_command(&root.0.join(format!("mismatch-{arm}")))
+            .spawn()
+            .unwrap();
+        mismatch
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"1\t4\tquarterly active\nquarterly 7 4 1\n\n")
+            .unwrap();
+        let output = mismatch.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "partial ranks emitted");
+    }
 }

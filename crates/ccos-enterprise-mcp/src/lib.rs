@@ -55,6 +55,9 @@ pub use document_ranking::{
     DocumentRanker, DocumentRankingConfigError, DocumentRankingMode, EncodedDocumentMemory,
     ServedDocumentMemory, ServedIndexMut, SharedEncoder, DEFAULT_FUSED_ALPHA, DEFAULT_FUSED_POOL,
 };
+pub mod connection_journal;
+#[cfg(unix)]
+pub mod connection_store;
 pub mod governed_advanced_qpages;
 pub mod governed_connections;
 pub mod governed_context_tool;
@@ -69,6 +72,7 @@ pub mod governed_evidence_tool;
 pub mod governed_purge_tool;
 pub mod governed_qpage_result;
 pub mod sml_a8_result;
+pub mod sml_a8_worker;
 pub use governed_purge_tool::{
     govern_governed_purge, governed_key_rotate_tool_spec, governed_purge_tool_spec,
     GOVERNED_KEY_ROTATE_PERMISSION, GOVERNED_KEY_ROTATE_TOOL, GOVERNED_PURGE_PERMISSION,

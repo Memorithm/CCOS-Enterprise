@@ -34,6 +34,7 @@ use crate::recovery::{
 
 const LEGACY_GENERATION_SELECTOR_VERSION: u32 = 1;
 pub const GENERATION_SELECTOR_VERSION: u32 = 2;
+const SEGMENTED_SELECTOR_VERSION: u32 = 3;
 /// Legacy v1 mutable governance directory. Version 2 does not write here.
 pub const GOVERNANCE_DIR: &str = "governance";
 pub const PROVIDER_GENERATIONS_DIR: &str = "provider-generations";
@@ -43,6 +44,8 @@ const PROVIDER_LOCK_FILE: &str = ".provider-generation.lock";
 const MAX_SELECTOR_BYTES: usize = 64 * 1024;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+#[path = "append_storage.rs"]
+mod append_storage;
 #[path = "purge.rs"]
 mod purge;
 pub use purge::{PreparedPurge, PurgeReceipt};
@@ -147,6 +150,8 @@ struct WireSelector {
     governance_file: Option<String>,
     governance_sha256: String,
     config: RecoveryConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    append_chain: Option<append_storage::Chain>,
 }
 
 enum GenerationGovernance {
@@ -160,6 +165,7 @@ struct GenerationArtifacts {
     config: RecoveryConfig,
     governance_bytes: Vec<u8>,
     image: RecoveryImage,
+    append: Option<append_storage::PreparedSegment>,
 }
 
 /// An ordinary advance, validated against the exact selected generation.
@@ -190,6 +196,8 @@ pub struct ProviderGenerationStore {
     recovered: RecoveredGovernedMemory,
     _lock: File,
     cipher: Option<Arc<EnvelopeCipher>>,
+    append_chain: Option<append_storage::Chain>,
+    segmented_append: bool,
 }
 
 impl Drop for ProviderGenerationStore {
@@ -279,6 +287,7 @@ impl ProviderGenerationStore {
             governance_file: Some(governance_file),
             governance_sha256: sha256_hex(&governance_bytes),
             config,
+            append_chain: None,
         };
         publish_initial_selector(&root, &selector, cipher.as_deref())?;
 
@@ -340,7 +349,12 @@ impl ProviderGenerationStore {
                 }
                 Self::open_v1(root, lock, expected_tenant, selector)
             }
-            GENERATION_SELECTOR_VERSION => {
+            GENERATION_SELECTOR_VERSION | SEGMENTED_SELECTOR_VERSION => {
+                if selector.version == SEGMENTED_SELECTOR_VERSION && cipher.is_some() {
+                    return Err(ProviderGenerationError::Invalid(
+                        "segmented provider is development plaintext only",
+                    ));
+                }
                 Self::open_v2(root, lock, expected_tenant, selector, cipher)
             }
             _ => Err(ProviderGenerationError::Invalid(
@@ -378,6 +392,8 @@ impl ProviderGenerationStore {
             recovered,
             _lock: lock.into_file(),
             cipher: None,
+            append_chain: None,
+            segmented_append: false,
         })
     }
 
@@ -412,7 +428,28 @@ impl ProviderGenerationStore {
             return Err(ProviderGenerationError::GovernanceMismatch);
         }
         let current = decode_governed_memory_projection(&governance_bytes, &expected_tenant)?;
-        let recovered = open_provider_image(&root, &selector, &current, cipher.as_deref())?;
+        let append_chain = if selector.version == SEGMENTED_SELECTOR_VERSION {
+            selector.append_chain.clone()
+        } else {
+            Some(append_storage::Chain::anchor(&selector))
+        };
+        let recovered = if selector.version == SEGMENTED_SELECTOR_VERSION {
+            if selector.image_file != provider_generation_filename(selector.generation) {
+                return Err(ProviderGenerationError::Invalid(
+                    "noncanonical segmented filename",
+                ));
+            }
+            append_storage::restore(
+                &root,
+                &selector,
+                &current,
+                append_chain
+                    .as_ref()
+                    .ok_or(ProviderGenerationError::Invalid("missing segmented chain"))?,
+            )?
+        } else {
+            open_provider_image(&root, &selector, &current, cipher.as_deref())?
+        };
         Ok(Self {
             root,
             tenant: expected_tenant,
@@ -422,6 +459,8 @@ impl ProviderGenerationStore {
             recovered,
             _lock: lock.into_file(),
             cipher,
+            append_chain,
+            segmented_append: false,
         })
     }
 
@@ -481,8 +520,11 @@ impl ProviderGenerationStore {
         let root = self.root.clone();
         let tenant = self.tenant.clone();
         let cipher = self.cipher.clone();
+        let segmented_append = self.segmented_append;
         drop(self);
-        Self::open_with_cipher(&root, tenant, cipher)
+        let mut next = Self::open_with_cipher(&root, tenant, cipher)?;
+        next.segmented_append = segmented_append;
+        Ok(next)
     }
 
     fn build_generation_artifacts(
@@ -498,11 +540,14 @@ impl ProviderGenerationStore {
         let governance_bytes = encode_governed_memory_projection(authority)?;
         let current = decode_governed_memory_projection(&governance_bytes, &self.tenant)?;
         let image = RecoveryImage::capture(&current, config, records)?;
+        let append =
+            append_storage::prepare(self, config, records, generation, &governance_bytes, &image)?;
         Ok(GenerationArtifacts {
             generation,
             config,
             governance_bytes,
             image,
+            append,
         })
     }
 
@@ -514,7 +559,9 @@ impl ProviderGenerationStore {
         config: RecoveryConfig,
         records: &[RecoveryRecord],
     ) -> Result<(), ProviderGenerationError> {
-        let artifacts = self.build_generation_artifacts(authority, config, records)?;
+        let mut artifacts = self.build_generation_artifacts(authority, config, records)?;
+        // A physical purge always rebases to a complete sanitized generation.
+        artifacts.append = None;
         self.publish_artifacts(artifacts)
     }
 
@@ -527,6 +574,7 @@ impl ProviderGenerationStore {
             config,
             governance_bytes,
             image,
+            append,
         } = artifacts;
         let root = &self.root;
         let tenant = &self.tenant;
@@ -545,16 +593,28 @@ impl ProviderGenerationStore {
             MAX_GOVERNED_MEMORY_PROJECTION_BYTES,
         )?;
         let image_file = provider_generation_filename(generation);
-        new_or_exact_artifact(
-            root,
-            self.cipher.as_deref(),
-            &provider_generations.join(&image_file),
-            image.as_bytes(),
-            crate::recovery::MAX_RECOVERY_IMAGE_BYTES,
-        )?;
+        let (version, append_chain) = if let Some(segment) = append {
+            new_or_exact_artifact(
+                root,
+                None,
+                &provider_generations.join(&image_file),
+                &segment.bytes,
+                append_storage::MAX_DELTA_BYTES,
+            )?;
+            (SEGMENTED_SELECTOR_VERSION, Some(segment.chain))
+        } else {
+            new_or_exact_artifact(
+                root,
+                self.cipher.as_deref(),
+                &provider_generations.join(&image_file),
+                image.as_bytes(),
+                crate::recovery::MAX_RECOVERY_IMAGE_BYTES,
+            )?;
+            (GENERATION_SELECTOR_VERSION, None)
+        };
         purge::checkpoint(root, "artifacts")?;
         let selector = WireSelector {
-            version: GENERATION_SELECTOR_VERSION,
+            version,
             tenant: tenant.as_str().to_string(),
             generation,
             image_file,
@@ -562,8 +622,22 @@ impl ProviderGenerationStore {
             governance_file: Some(governance_file),
             governance_sha256: sha256_hex(&governance_bytes),
             config,
+            append_chain,
         };
         replace_selector(root, &selector, self.cipher.as_deref())
+    }
+
+    /// Explicit operator opt-in for bounded plaintext development append
+    /// storage. Existing authorization, accepted-write and purge gates remain.
+    /// Full logical image validation still runs; this optimizes disk writes.
+    pub fn enable_segmented_append(&mut self) -> Result<(), ProviderGenerationError> {
+        if self.cipher.is_some() {
+            return Err(ProviderGenerationError::Invalid(
+                "encrypted segmented storage is not qualified",
+            ));
+        }
+        self.segmented_append = true;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -779,9 +853,15 @@ fn validate_selector(
 ) -> Result<(), ProviderGenerationError> {
     if selector.version != LEGACY_GENERATION_SELECTOR_VERSION
         && selector.version != GENERATION_SELECTOR_VERSION
+        && selector.version != SEGMENTED_SELECTOR_VERSION
     {
         return Err(ProviderGenerationError::Invalid(
             "unsupported selector version",
+        ));
+    }
+    if (selector.version == SEGMENTED_SELECTOR_VERSION) != selector.append_chain.is_some() {
+        return Err(ProviderGenerationError::Invalid(
+            "selector/append chain version mismatch",
         ));
     }
     if selector.tenant != tenant.as_str() {

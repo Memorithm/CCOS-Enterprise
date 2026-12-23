@@ -378,6 +378,38 @@ impl ConnectionIndex {
         Ok(out)
     }
 
+    /// Rebuild a private candidate from an authenticated immutable base and
+    /// committed versions in publication order. The owner must first verify
+    /// the manifest, exact parent/scope, digests and review at publication.
+    /// No intermediate index escapes on failure; adjacency is built once.
+    pub fn from_committed_versions(
+        registry: &QPageRegistry,
+        policy: &VariantPolicy,
+        expected_scope: Scope,
+        base: Snapshot,
+        expected_epoch: u64,
+        versions: impl ExactSizeIterator<Item = Version>,
+    ) -> Result<Self, Error> {
+        let count = versions.len();
+        if count > MAX_HISTORY.saturating_sub(base.versions.len())
+            || base.epoch.checked_add(count as u64) != Some(expected_epoch)
+        {
+            return Err(Error::InvalidSnapshot);
+        }
+        let mut candidate = Self::from_snapshot(registry, policy, expected_scope, base)?;
+        for version in versions {
+            if version.recorded_at <= candidate.latest_recorded {
+                return Err(Error::Stale);
+            }
+            candidate.push_verified(version)?;
+            candidate.epoch = candidate.epoch.checked_add(1).ok_or(Error::Stale)?;
+        }
+        if candidate.epoch != expected_epoch {
+            return Err(Error::InvalidSnapshot);
+        }
+        Ok(candidate)
+    }
+
     /// Staged serializable representation; durable publication and external
     /// digest verification remain the responsibility of the governed host.
     pub fn snapshot(&self) -> Snapshot {

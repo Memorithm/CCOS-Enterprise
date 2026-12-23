@@ -8,13 +8,12 @@
 //! promotes its trust state.
 
 use ccos_enterprise_memory::{
-    GovernedMemoryProjection, MemoryAssetDescriptor, MemoryAssetId, MemoryError, MemoryEvidenceRef,
-    MemoryGraphError, MemoryLineage, MemorySpace, MemoryStratum, MemoryTrustMetadata,
-    MemoryValidationState,
+    MemoryAssetDescriptor, MemoryAssetId, MemoryError, MemoryEvidenceRef, MemoryGraphError,
+    MemoryLineage, MemorySpace, MemoryStratum, MemoryTrustMetadata, MemoryValidationState,
 };
 
-use crate::generation::{ProviderGenerationError, ProviderGenerationStore};
-use crate::recovery::{RecoveryConfig, RecoveryRecord};
+use crate::generation::{PreparedAdvance, ProviderGenerationError, ProviderGenerationStore};
+use crate::recovery::RecoveryRecord;
 
 /// Complete semantic input for one already-admitted direct evidence write.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,11 +31,7 @@ pub struct AcceptedEvidenceWrite {
 /// committing it.
 #[derive(Debug)]
 pub struct PreparedEvidenceGeneration {
-    base_generation: u64,
-    base_digest: [u8; 32],
-    authority: GovernedMemoryProjection,
-    config: RecoveryConfig,
-    records: Vec<RecoveryRecord>,
+    advance: PreparedAdvance,
     asset_id: MemoryAssetId,
 }
 
@@ -152,12 +147,9 @@ impl ProviderGenerationStore {
             forgotten: false,
         });
 
+        let advance = self.prepare_advance(&authority, self.config(), &records)?;
         Ok(PreparedEvidenceGeneration {
-            base_generation: self.generation(),
-            base_digest: self.recovered().digest(),
-            authority,
-            config: self.config(),
-            records,
+            advance,
             asset_id: write.asset_id,
         })
     }
@@ -165,20 +157,17 @@ impl ProviderGenerationStore {
     /// Commit a previously prepared complete population as the next generation.
     ///
     /// The owner is consumed. A preparation from another generation or digest is
-    /// refused before publication. Once `advance` begins, its existing selector-
+    /// refused before publication. Once publication begins, its existing selector-
     /// last protocol and uncertain-publication rules apply.
     pub fn commit_prepared_evidence(
         self,
         prepared: PreparedEvidenceGeneration,
     ) -> Result<(Self, EvidenceGenerationReceipt), AcceptedEvidenceWriteError> {
-        if self.generation() != prepared.base_generation
-            || self.recovered().digest() != prepared.base_digest
-            || self.tenant() != &prepared.authority.tenant
-        {
+        if !self.matches_prepared_advance(&prepared.advance) {
             return Err(AcceptedEvidenceWriteError::StalePreparation);
         }
         let asset_id = prepared.asset_id;
-        let next = self.advance(prepared.authority, prepared.config, &prepared.records)?;
+        let next = self.commit_advance(prepared.advance)?;
         let receipt = EvidenceGenerationReceipt {
             generation: next.generation(),
             asset_id,

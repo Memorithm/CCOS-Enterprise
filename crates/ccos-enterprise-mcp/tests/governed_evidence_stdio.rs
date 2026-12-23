@@ -558,3 +558,49 @@ fn succeeded_purge_receipt_revalidates_compaction_before_settlement() {
         .unwrap()
         .matches_purge_receipt(&receipt));
 }
+
+#[test]
+fn full_generation_rejects_write_without_poisoning_stdio_or_restart() {
+    use ccos_enterprise_provider_adapter::generation::PROVIDER_SELECTOR_FILE;
+
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let state = root.0.join("server");
+    let mut limited = config();
+    limited.per_tenant_capacity = 2;
+    drop(ProviderGenerationStore::initialize(&provider, authority(), limited, &records()).unwrap());
+    let (token, public) = token();
+    let mut server = ServerProcess::spawn(&state, &provider, &token, &public);
+    let valid = server.request(write_call(1, "fill-capacity", "attempt-fill", "valid"));
+    assert_eq!(
+        valid["result"]["structuredContent"]["generation"], 1,
+        "{valid}"
+    );
+    let before = std::fs::read(provider.join(PROVIDER_SELECTOR_FILE)).unwrap();
+
+    let denied = server.request(write_call(2, "capacity-full", "attempt-full", "extra"));
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(
+        std::fs::read(provider.join(PROVIDER_SELECTOR_FILE)).unwrap(),
+        before
+    );
+    let recalled = server.request(context_call(3, "after-full", "attempt-context"));
+    assert_eq!(
+        recalled["result"]["structuredContent"]["generation"], 1,
+        "{recalled}"
+    );
+    server.stop();
+
+    let store = ProviderGenerationStore::open(&provider, tenant()).unwrap();
+    assert_eq!(store.generation(), 1);
+    assert_eq!(store.recovered().stored_records(), 2);
+    assert!(store.governance().graph.descriptor(&id("extra")).is_none());
+    drop(store);
+    let mut restarted = ServerProcess::spawn(&state, &provider, &token, &public);
+    let recalled = restarted.request(context_call(4, "after-restart", "attempt-restart"));
+    assert_eq!(
+        recalled["result"]["structuredContent"]["generation"], 1,
+        "{recalled}"
+    );
+    restarted.stop();
+}

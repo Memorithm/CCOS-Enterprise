@@ -459,6 +459,14 @@ impl<E: Encoder> DocumentMemory<E> {
         self.docs.is_empty()
     }
 
+    /// Borrow the original text for a live document in this index.
+    ///
+    /// The caller still owns any tenant/space admission and must not treat a
+    /// ranked slot as authority. An absent slot has no text.
+    pub fn text(&self, id: u64) -> Option<&str> {
+        self.docs.get(&id).map(String::as_str)
+    }
+
     /// Insert or replace document `id`. Invalid dense embeddings leave the index unchanged.
     pub fn upsert(&mut self, id: u64, text: &str) -> Result<(), DocumentRankError> {
         let dense = match self.config.mode {
@@ -1193,5 +1201,37 @@ mod tests {
         assert!(m.rank("x", 5).unwrap().is_empty());
         let mut m = mem(RankMode::Lexical, None);
         assert!(m.rank("timeout", 0).unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod original_text_tests {
+    use super::*;
+    struct Lexical;
+    impl Encoder for Lexical {
+        fn embedding_dim(&self) -> usize {
+            1
+        }
+        fn encode(&mut self, _: &str) -> Vec<f32> {
+            vec![1.0]
+        }
+    }
+
+    #[test]
+    fn text_tracks_the_exact_live_document() {
+        let mut memory = DocumentMemory::new(
+            Lexical,
+            DocRankConfig {
+                mode: RankMode::Lexical,
+                ..DocRankConfig::default()
+            },
+        );
+        assert_eq!(memory.text(10), None);
+        memory.upsert(10, "équipement A\n").unwrap();
+        assert_eq!(memory.text(10), Some("équipement A\n"));
+        memory.upsert(10, "équipement B").unwrap();
+        assert_eq!(memory.text(10), Some("équipement B"));
+        assert!(memory.delete(10));
+        assert_eq!(memory.text(10), None);
     }
 }

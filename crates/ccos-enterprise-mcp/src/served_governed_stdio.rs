@@ -31,8 +31,9 @@ enum GovernedRead {
 /// Document index derived from one provider generation: lexical-only (BM25) by default, dense or
 /// fused when the operator injected a CPU encoder at boot (see [`DocumentRanker`]).
 ///
-/// Never persisted on its own: it is rebuilt from the verified governed assets of the selected
-/// generation at boot and whenever a governed mutation publishes a new generation.
+/// Never persisted on its own: rebuilt from verified governed assets at boot. After a
+/// generation change, lexical reuse requires an exact ordered prefix of the new projection;
+/// otherwise the full index is rebuilt.
 pub(super) struct DocumentIndex {
     generation: u64,
     memory: ServedDocumentMemory,
@@ -395,8 +396,45 @@ impl Server {
             .as_ref()
             .is_none_or(|index| index.generation != store.generation())
         {
-            self.document_index =
-                Some(DocumentIndex::rebuild(store, &self.config.document_ranker)?);
+            // Reuse only a lexical index whose entire per-partition prefix matches
+            // the newly recovered authoritative input. A rollback, deletion, edit,
+            // reordering or loadout change that breaks a prefix goes through rebuild.
+            let extension = match self.document_index.as_mut() {
+                Some(index) if index.generation < store.generation() => {
+                    match index.memory.index_mut() {
+                        ServedIndexMut::Lexical(memory) => {
+                            store.recovered().try_extend_document_index(memory)
+                        }
+                        ServedIndexMut::Encoded(_) => Ok(false),
+                    }
+                }
+                _ => Ok(false),
+            };
+            match extension {
+                Ok(true) => {
+                    let index = self
+                        .document_index
+                        .as_mut()
+                        .ok_or_else(|| "extended index is missing".to_string())?;
+                    index.generation = store.generation();
+                    eprintln!(
+                        "ccos-enterprise-mcp: governed lexical document index extended (generation {})",
+                        store.generation()
+                    );
+                }
+                Ok(false) => {
+                    self.document_index =
+                        Some(DocumentIndex::rebuild(store, &self.config.document_ranker)?);
+                }
+                Err(_) => {
+                    // An extension error can leave the derived index partially
+                    // updated. Never serve or reuse it. Rebuild under the same
+                    // currently acknowledged authority, failing closed on error.
+                    self.document_index = None;
+                    self.document_index =
+                        Some(DocumentIndex::rebuild(store, &self.config.document_ranker)?);
+                }
+            }
         }
         let index = self
             .document_index

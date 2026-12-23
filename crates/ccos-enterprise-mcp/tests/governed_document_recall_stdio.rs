@@ -684,3 +684,203 @@ fn real_stdio_serves_fused_minilm_when_configured() {
     assert_eq!(items[0]["asset_id"], "active");
     server.stop();
 }
+
+#[test]
+fn lexical_generation_append_reuses_exact_prefix_but_invalidation_forces_rebuild() {
+    let root = Directory::new();
+    let mut population = records();
+    let store = ProviderGenerationStore::initialize(
+        root.0.join("provider"),
+        authority(),
+        config(),
+        &population,
+    )
+    .unwrap();
+    let mut index = lexical_only_memory();
+    store
+        .recovered()
+        .rebuild_document_index(&mut index)
+        .unwrap();
+    let acme = TenantId::validated("acme").unwrap();
+    let budget = MemoryContextBudget::new(8, 4096).unwrap();
+    // Warm the actual lexical index before the generation transition.
+    let _ = recall_governed_documents(
+        &mut index,
+        &acme,
+        store.governance(),
+        GovernedRecallTrustPolicy::VerifiedOnly,
+        "quarterly",
+        8,
+        budget,
+    )
+    .unwrap();
+
+    let mut next = authority();
+    let appended = id("append");
+    next.graph
+        .register(
+            MemoryAssetDescriptor::new(
+                appended.clone(),
+                MemorySpace::Tenant,
+                MemoryStratum::Evidence,
+                MemoryLineage::root([MemoryEvidenceRef::new("audit:append").unwrap()]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    next.trust.insert(
+        appended.clone(),
+        MemoryTrustMetadata::new(
+            MemoryValidationState::Verified,
+            1,
+            1,
+            0,
+            ["proof:append".to_string()],
+        )
+        .unwrap(),
+    );
+    population.push(RecoveryRecord {
+        asset_id: appended,
+        embedding: vec![1.0, 0.0],
+        payload: text("append").into_bytes(),
+        forgotten: false,
+    });
+    let store = store.advance(next.clone(), config(), &population).unwrap();
+    assert!(store
+        .recovered()
+        .try_extend_document_index(&mut index)
+        .unwrap());
+    let mut fresh = lexical_only_memory();
+    store
+        .recovered()
+        .rebuild_document_index(&mut fresh)
+        .unwrap();
+    for q in ["quarterly revenue report", "active", "append", "unmatched"] {
+        let a = recall_governed_documents(
+            &mut index,
+            &acme,
+            store.governance(),
+            GovernedRecallTrustPolicy::VerifiedOnly,
+            q,
+            8,
+            budget,
+        )
+        .unwrap();
+        let b = recall_governed_documents(
+            &mut fresh,
+            &acme,
+            store.governance(),
+            GovernedRecallTrustPolicy::VerifiedOnly,
+            q,
+            8,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(
+            ccos_enterprise_mcp::document_recall_result(&a),
+            ccos_enterprise_mcp::document_recall_result(&b)
+        );
+    }
+    next.graph.invalidate(&id("active")).unwrap();
+    let store = store.advance(next, config(), &population).unwrap();
+    // A formerly indexed row is no longer admitted. The optimized path refuses,
+    // leaving a fresh generation rebuild as the only usable index.
+    assert!(!store
+        .recovered()
+        .try_extend_document_index(&mut index)
+        .unwrap());
+    let mut fresh = lexical_only_memory();
+    store
+        .recovered()
+        .rebuild_document_index(&mut fresh)
+        .unwrap();
+    let a = recall_governed_documents(
+        &mut fresh,
+        &acme,
+        store.governance(),
+        GovernedRecallTrustPolicy::VerifiedOnly,
+        "quarterly",
+        8,
+        budget,
+    )
+    .unwrap();
+    assert!(a.chunks().iter().all(|c| c.asset_id != id("active")));
+}
+
+#[test]
+fn served_lexical_index_extends_once_after_accepted_write_and_restarts_exactly() {
+    use std::io::Read;
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let state = root.0.join("server");
+    drop(
+        ProviderGenerationStore::initialize(&provider, authority(), config(), &records()).unwrap(),
+    );
+    let (token, public) = token();
+    let mut server = ServerProcess::spawn(&state, &provider, &token, &public);
+    assert_recall(&server.request(call(1, "acme", "warm-old", query())));
+
+    let mut write = call(
+        2,
+        "acme",
+        "append-new",
+        json!({
+            "asset_id":"new-unverified",
+            "evidence_ref":"audit:new-unverified",
+            "embedding":[1.0,0.0],
+            "payload_bytes":"quarterly revenue report new-unverified".as_bytes()
+        }),
+    );
+    write["params"]["name"] = json!("memory.evidence.write");
+    let accepted = server.request(write);
+    assert_eq!(
+        accepted["result"]["structuredContent"]["generation"], 1,
+        "{accepted}"
+    );
+
+    let first = server.request(call(3, "acme", "read-new", query()));
+    let structured = &first["result"]["structuredContent"];
+    assert_eq!(structured["generation"], 1, "{first}");
+    assert_eq!(structured["trust_policy"], "verified_only");
+    let items = structured["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["asset_id"], "active");
+    assert!(!first.to_string().contains("new-unverified"));
+    let warm = server.request(call(4, "acme", "warm-new", query()));
+    assert_eq!(warm["result"]["structuredContent"], *structured);
+    // Inspect only this child process's stderr, after stopping it. Bounded
+    // calls generate a handful of lines, no background reader or live service.
+    server.child.kill().unwrap();
+    let _ = server.child.wait().unwrap();
+    let mut trace = String::new();
+    server
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut trace)
+        .unwrap();
+    assert_eq!(
+        trace
+            .matches("governed document index rebuilt (generation 0,")
+            .count(),
+        1,
+        "{trace}"
+    );
+    assert_eq!(
+        trace
+            .matches("governed lexical document index extended (generation 1)")
+            .count(),
+        1,
+        "{trace}"
+    );
+    assert!(
+        !trace.contains("governed document index rebuilt (generation 1,"),
+        "{trace}"
+    );
+
+    let mut restarted = ServerProcess::spawn(&state, &provider, &token, &public);
+    let read = restarted.request(call(5, "acme", "after-restart-new", query()));
+    assert_eq!(read["result"]["structuredContent"], *structured);
+    restarted.stop();
+}

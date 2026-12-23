@@ -227,6 +227,62 @@ impl<E: Encoder, F: Fn() -> E, S: IngestScorer> GovernedDocumentMemory<E, F, S> 
         }
     }
 
+    /// Extend a derived lexical index only when each existing partition is an exact,
+    /// ordered prefix of the complete newly admitted text population. No guard or
+    /// encoder-backed ranking may reuse this path. The caller must discard this
+    /// index on an insertion error and rebuild from the authoritative generation.
+    /// A false return never mutates the index. This method does not grant authority.
+    pub fn try_extend_lexical_projection(
+        &mut self,
+        tenant: &TenantId,
+        writes: &[GovernedDocumentWrite<'_>],
+    ) -> Result<bool, DocumentMemoryError> {
+        if self.config.mode != ccos_core::doc_memory::RankMode::Lexical || self.guard.is_some() {
+            return Ok(false);
+        }
+        let mut positions = BTreeMap::<&MemorySpace, u64>::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = Vec::new();
+        for (i, w) in writes.iter().enumerate() {
+            w.space.validate()?;
+            if w.text.trim().is_empty() || !seen.insert(w.asset_id) {
+                return Ok(false);
+            }
+            let slot = positions.entry(w.space).or_default();
+            if let Some(partition) = self.partitions.get(&(tenant.clone(), w.space.clone())) {
+                if *slot < partition.next {
+                    if partition.by_slot.get(slot) != Some(w.asset_id)
+                        || partition.by_asset.get(w.asset_id) != Some(slot)
+                        || partition.memory.text(*slot) != Some(w.text)
+                    {
+                        return Ok(false);
+                    }
+                } else {
+                    pending.push(i);
+                }
+            } else {
+                pending.push(i);
+            }
+            *slot = slot.checked_add(1).ok_or(DocumentMemoryError::Memory(
+                MemoryError::InvalidConfiguration("document slot overflow"),
+            ))?;
+        }
+        for ((owner, space), partition) in &self.partitions {
+            if owner != tenant
+                || u64::try_from(partition.memory.len()).ok() != Some(partition.next)
+                || partition.by_slot.len() != partition.memory.len()
+                || partition.by_asset.len() != partition.memory.len()
+                || positions.get(space).copied().unwrap_or(0) < partition.next
+            {
+                return Ok(false);
+            }
+        }
+        for i in pending {
+            self.insert_document(TenantScope::new(tenant.clone(), writes[i]))?;
+        }
+        Ok(true)
+    }
+
     /// Remove a document; returns whether it was present.
     pub fn delete_document(
         &mut self,
@@ -374,5 +430,110 @@ mod shared_text_tests {
                 MemoryError::InvalidConfiguration("inconsistent document slot identity")
             ))
         ));
+    }
+}
+
+#[cfg(test)]
+mod append_projection_tests {
+    use super::*;
+    use ccos_core::doc_memory::RankMode;
+    struct Lexical;
+    impl Encoder for Lexical {
+        fn embedding_dim(&self) -> usize {
+            1
+        }
+        fn encode(&mut self, _: &str) -> Vec<f32> {
+            vec![1.0]
+        }
+    }
+
+    fn rank(
+        memory: &mut GovernedDocumentMemory<Lexical, impl Fn() -> Lexical>,
+        tenant: &TenantId,
+        spaces: &[MemorySpace],
+        query: &str,
+    ) -> Vec<(MemoryAssetId, Vec<u8>, u32)> {
+        let loadout = MemoryLoadout::new(spaces.iter().cloned()).unwrap();
+        memory
+            .recall_documents(TenantScope::new(
+                tenant.clone(),
+                DocumentRecallQuery {
+                    text: query,
+                    k: 3,
+                    loadout: &loadout,
+                },
+            ))
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.asset_id, r.payload, r.similarity.to_bits()))
+            .collect()
+    }
+
+    #[test]
+    fn exact_partition_prefix_matches_rebuild_after_many_appends_and_rejects_changes() {
+        let tenant = TenantId::new("acme").unwrap();
+        let other = TenantId::new("other").unwrap();
+        let spaces = [MemorySpace::Tenant, MemorySpace::project("p1").unwrap()];
+        let ids: Vec<_> = (0..256)
+            .map(|i| MemoryAssetId::new(format!("asset-{i}")).unwrap())
+            .collect();
+        let texts: Vec<_> = (0..256)
+            .map(|i| format!("machine eau diagnostic groupe {}", i % 11))
+            .collect();
+        let writes: Vec<_> = (0..256)
+            .map(|i| GovernedDocumentWrite {
+                asset_id: &ids[i],
+                space: &spaces[i % 2],
+                text: &texts[i],
+            })
+            .collect();
+        let mut memory = GovernedDocumentMemory::new(|| Lexical, DocRankConfig::default());
+        for count in (8..=256).step_by(8) {
+            assert!(memory
+                .try_extend_lexical_projection(&tenant, &writes[..count])
+                .unwrap());
+            let mut fresh = GovernedDocumentMemory::new(|| Lexical, DocRankConfig::default());
+            for w in &writes[..count] {
+                fresh
+                    .insert_document(TenantScope::new(tenant.clone(), *w))
+                    .unwrap();
+            }
+            for q in ["machine", "groupe 7", "absent", "diagnostic eau"] {
+                assert_eq!(
+                    rank(&mut memory, &tenant, &spaces, q),
+                    rank(&mut fresh, &tenant, &spaces, q)
+                );
+            }
+        }
+        let before = rank(&mut memory, &tenant, &spaces, "machine");
+        let mut bad = writes.clone();
+        bad.swap(0, 2);
+        assert!(!memory.try_extend_lexical_projection(&tenant, &bad).unwrap());
+        let mut bad = writes.clone();
+        bad[1].text = "changed";
+        assert!(!memory.try_extend_lexical_projection(&tenant, &bad).unwrap());
+        assert!(!memory
+            .try_extend_lexical_projection(&tenant, &writes[..255])
+            .unwrap());
+        let mut bad = writes.clone();
+        bad.push(writes[0]);
+        assert!(!memory.try_extend_lexical_projection(&tenant, &bad).unwrap());
+        let mut bad = writes.clone();
+        bad[0].space = &spaces[1];
+        assert!(!memory.try_extend_lexical_projection(&tenant, &bad).unwrap());
+        assert!(!memory
+            .try_extend_lexical_projection(&other, &writes)
+            .unwrap());
+        assert_eq!(before, rank(&mut memory, &tenant, &spaces, "machine"));
+        let mut dense = GovernedDocumentMemory::new(
+            || Lexical,
+            DocRankConfig {
+                mode: RankMode::Dense,
+                ..Default::default()
+            },
+        );
+        assert!(!dense
+            .try_extend_lexical_projection(&tenant, &writes)
+            .unwrap());
     }
 }

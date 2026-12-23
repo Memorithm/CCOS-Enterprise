@@ -153,6 +153,10 @@ use ccos_enterprise_mcp::governed_connections::{
 use ccos_enterprise_mcp::governed_qpage_result::{
     governed_cost_bounded_tool_spec, GOVERNED_COST_BOUNDED_RECALL_TOOL,
 };
+use ccos_enterprise_mcp::governed_sharded_recall::{
+    govern_sharded_recall, sharded_tool_spec, ShardedRecall,
+    MAX_MANIFEST_BYTES as MAX_SHARD_MANIFEST_BYTES, SHARDED_TOOL,
+};
 use ccos_enterprise_qpages::AdvancedQPageVariant;
 
 #[derive(Debug, Clone)]
@@ -183,6 +187,7 @@ struct Config {
     bootstrap_cost_bounded: bool,
     connection_catalog: Option<ConnectionStartup>,
     segmented_provider: bool,
+    shard_manifest: Option<(PathBuf, [u8; 32])>,
 }
 
 impl Config {
@@ -281,6 +286,15 @@ impl Config {
                 && data_at_rest_profile_from(std::env::var("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE"))?=="development"=>true,
             _=>return Err("segmented provider requires explicit development plaintext profile with governed provider".into()),
         };
+        let shard_manifest = match (std::env::var_os("CCOS_ENTERPRISE_SHARD_MANIFEST"),std::env::var_os("CCOS_ENTERPRISE_SHARD_MANIFEST_SHA256")) {
+            (None,None)=>None,
+            (Some(path),Some(digest)) if !path.is_empty() && governed_memory_root.is_some() && envelope.is_none()
+                && data_at_rest_profile_from(std::env::var("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE"))?=="development" => {
+                let digest=digest.to_str().ok_or("shard manifest digest must be UTF-8")?;
+                Some((PathBuf::from(path),decode_hex_32(digest)?))
+            }
+            _=>return Err("shard manifest requires exact pin, plaintext development profile and primary provider".into()),
+        };
         let state_dir = PathBuf::from(required_env("CCOS_ENTERPRISE_STATE_DIR")?);
         validate_data_at_rest_profile(
             &tenant,
@@ -315,6 +329,7 @@ impl Config {
             bootstrap_cost_bounded,
             connection_catalog,
             segmented_provider,
+            shard_manifest,
         })
     }
 }
@@ -1335,6 +1350,7 @@ struct Server {
     evidence: Option<served_provenance::ServedEvidence>,
     document_index: Option<served_governed_stdio::DocumentIndex>,
     connection_catalog: Option<GovernedConnectionCatalog>,
+    sharded_recall: Option<ShardedRecall>,
     poisoned: Option<String>,
 }
 
@@ -1385,6 +1401,21 @@ impl Server {
                 deployment.activate_variant_governed(&tenant_id, variant, None, now()?)?;
             }
         }
+        if config.shard_manifest.is_some() {
+            govern_sharded_recall(&mut deployment);
+            let id = ccos_enterprise_tenancy::TenantId::validated(&config.tenant)
+                .ok_or("invalid shard tenant")?;
+            deployment
+                .tenant_mut(&config.tenant)
+                .ok_or("configured tenant missing")?
+                .permit_variant(AdvancedQPageVariant::MultiTenantFederated);
+            deployment.activate_variant_governed(
+                &id,
+                AdvancedQPageVariant::MultiTenantFederated,
+                None,
+                now()?,
+            )?;
+        }
         if !deployment.assign(org, actor, ROLE_NAME) {
             return Err("configured actor could not be assigned the DSH memory role".into());
         }
@@ -1434,6 +1465,17 @@ impl Server {
         {
             return Err("connection catalog cannot activate existing tenant policy; explicit governed migration required".into());
         }
+        if config.shard_manifest.is_some()
+            && (!tenant
+                .qpages
+                .is_active(AdvancedQPageVariant::MultiTenantFederated)
+                || tenant
+                    .variant_policy
+                    .evaluate(AdvancedQPageVariant::MultiTenantFederated)
+                    != ccos_enterprise_qpages::policy::ActivationDecision::Allowed)
+        {
+            return Err("shard manifest cannot activate existing tenant policy; explicit governed migration required".into());
+        }
         if !tenant.models.0.contains(&config.model) {
             return Err("configured model is absent from durable tenant allowlist".into());
         }
@@ -1470,6 +1512,7 @@ impl Server {
             tool: effect.tool.clone(),
             request_id: effect.request_id.clone(),
         };
+        let sharded = effect.tool == SHARDED_TOOL;
         let connection = connection_mode(&effect.tool).is_some();
         let advanced = advanced_kind(&effect.tool);
         if connection || advanced.is_some() {
@@ -1484,7 +1527,7 @@ impl Server {
             request: &request,
             model: &effect.model,
             cost_tokens: effect.cost_tokens,
-            variant: if let Some(kind)=advanced{Some(advanced_variant(kind))}else if connection {Some(AdvancedQPageVariant::Hierarchical)} else {(effect.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL).then_some(AdvancedQPageVariant::CostBounded)},
+            variant: if let Some(kind)=advanced{Some(advanced_variant(kind))}else if connection {Some(AdvancedQPageVariant::Hierarchical)} else if sharded {Some(AdvancedQPageVariant::MultiTenantFederated)} else {(effect.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL).then_some(AdvancedQPageVariant::CostBounded)},
             justification: None,
         }) {
             Outcome::Forwarded | Outcome::Replayed => persist_deployment(store, deployment),
@@ -1557,6 +1600,9 @@ impl Server {
         // static tool mapping. Reapplying the same permission is idempotent.
         govern_skill_catalogue(&mut deployment);
         govern_skill_audit(&mut deployment);
+        if config.shard_manifest.is_some() {
+            govern_sharded_recall(&mut deployment);
+        }
         if config.connection_catalog.is_some() {
             govern_connection_catalog(&mut deployment);
         }
@@ -1691,6 +1737,35 @@ impl Server {
             })
             .transpose()?;
 
+        let sharded_recall = config
+            .shard_manifest
+            .as_ref()
+            .map(|(path, digest)| {
+                let primary = governed_memory
+                    .as_ref()
+                    .ok_or("shard manifest requires primary provider")?;
+                reject_symlink_components(path, "shard manifest")?;
+                let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+                if !metadata.is_file() || metadata.len() > MAX_SHARD_MANIFEST_BYTES as u64 {
+                    return Err("shard manifest must be a bounded regular file".into());
+                }
+                let mut bytes = Vec::new();
+                fs::File::open(path)
+                    .and_then(|f| {
+                        f.take(MAX_SHARD_MANIFEST_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|e| e.to_string())?;
+                ShardedRecall::from_bytes(
+                    front_door.deployment(),
+                    primary,
+                    &config.state_dir,
+                    &bytes,
+                    *digest,
+                )
+            })
+            .transpose()?;
+
         let evidence = config
             .evidence_roots
             .as_ref()
@@ -1712,6 +1787,7 @@ impl Server {
             evidence,
             document_index,
             connection_catalog,
+            sharded_recall,
             poisoned: None,
         })
     }
@@ -1878,6 +1954,26 @@ impl Server {
                                 }
                                 tools.push(advanced_tool_spec(name));
                             }
+                        }
+                    }
+                    if let (Some(shards), Some(primary)) =
+                        (&self.sharded_recall, &self.governed_memory)
+                    {
+                        if shards.is_current(primary, primary.tenant())
+                            && self.front_door.deployment().qpage_variant_active(
+                                primary.tenant(),
+                                AdvancedQPageVariant::MultiTenantFederated,
+                            )
+                        {
+                            if tools.iter().any(|tool| {
+                                tool.get("name").and_then(Value::as_str) == Some(SHARDED_TOOL)
+                            }) {
+                                return Err((
+                                    -32000,
+                                    "shard capability collides with catalogue".into(),
+                                ));
+                            }
+                            tools.push(sharded_tool_spec());
                         }
                     }
                     Ok(json!({ "tools": tools }))
@@ -2439,6 +2535,12 @@ impl Server {
             && self.governed_memory.is_some()
         {
             return self.call_governed_mutation(&identity, &request, &meta, &arguments);
+        }
+        if request.tool == SHARDED_TOOL {
+            if self.sharded_recall.is_none() || self.governed_memory.is_none() {
+                return Ok(tool_error("CCOS Enterprise shard recall is not enabled"));
+            }
+            return self.call_governed_context(&identity, &request, &meta, &arguments);
         }
         if request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL && !self.config.bootstrap_cost_bounded
         {
@@ -3008,6 +3110,7 @@ mod tests {
             bootstrap_cost_bounded: false,
             connection_catalog: None,
             segmented_provider: false,
+            shard_manifest: None,
         }
     }
 

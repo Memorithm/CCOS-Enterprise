@@ -490,6 +490,31 @@ impl ConnectionIndex {
         Ok(())
     }
 
+    /// Exact current version check for a bounded, reviewed proposal host.
+    /// No history or body scan and no authority change.
+    pub fn validate_current_version(
+        &self,
+        authority: &Authority<'_>,
+        epoch: u64,
+        version: Version,
+    ) -> Result<(), Error> {
+        if self.scope != authority.scope {
+            return Err(Error::ScopeMismatch);
+        }
+        if self.epoch != epoch || self.current(version.key.id)? != version {
+            return Err(Error::Stale);
+        }
+        if !authority.proofs.contains(&version.proof) {
+            return Err(Error::Withdrawn);
+        }
+        Ok(())
+    }
+
+    /// The current active metadata count, no dormant traversal.
+    pub fn active_count(&self) -> usize {
+        self.active.values().map(BTreeSet::len).sum()
+    }
+
     fn current(&self, id: u64) -> Result<Version, Error> {
         self.histories
             .get(&id)

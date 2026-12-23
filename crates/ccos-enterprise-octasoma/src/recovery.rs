@@ -356,6 +356,15 @@ impl Write for LimitedOutput {
     }
 }
 
+/// Exact inventory of the currently eligible bootstrap corpus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BootstrapDocumentInventory {
+    pub documents: usize,
+    pub utf8_bytes: usize,
+    pub lexical_words: usize,
+    pub accounting_units: usize,
+}
+
 /// Rebuilt governed indexes, paired with immutable exact authority.
 ///
 /// No mutable backend or authority handle is exposed. Recall requires the caller
@@ -494,6 +503,100 @@ impl RecoveredGovernedMemory {
     /// population without exposing an arbitrary live-index export API.
     pub(crate) fn source_records(&self) -> &[RecoveryRecord] {
         &self.records
+    }
+
+    fn verified_bootstrap_document<'a>(
+        &'a self,
+        record: &'a RecoveryRecord,
+    ) -> Result<Option<GovernedDocumentWrite<'a>>, RecoveryError> {
+        let projection = self.authority.projection();
+        if projection
+            .trust
+            .get(&record.asset_id)
+            .is_none_or(|t| t.state() != MemoryValidationState::Verified)
+        {
+            return Ok(None);
+        }
+        let mut report = DocumentIndexRebuild::default();
+        let Some(write) = self.indexable_document(record, &mut report)? else {
+            return Ok(None);
+        };
+        if !projection
+            .loadout
+            .bindings()
+            .any(|b| &b.space == write.space && b.usage.allows_bootstrap())
+        {
+            return Ok(None);
+        }
+        Ok(Some(write))
+    }
+
+    /// Inventory of the actual verified bootstrap corpus, before allocating a
+    /// combined index. The trusted host supplies the exact accounting function
+    /// for the desired reader; its units need not be model tokenizer tokens.
+    pub fn verified_bootstrap_document_inventory(
+        &self,
+        expected_tenant: &ccos_enterprise_tenancy::TenantId,
+        expected_image: [u8; 32],
+        accounting: fn(&str) -> usize,
+    ) -> Result<BootstrapDocumentInventory, RecoveryError> {
+        if expected_tenant != &self.authority.projection().tenant || expected_image != self.digest {
+            return Err(RecoveryError::GovernanceMismatch);
+        }
+        let mut out = BootstrapDocumentInventory::default();
+        for row in &self.records {
+            let Some(write) = self.verified_bootstrap_document(row)? else {
+                continue;
+            };
+            out.documents = out
+                .documents
+                .checked_add(1)
+                .ok_or(RecoveryError::Limit("document inventory"))?;
+            out.utf8_bytes = out
+                .utf8_bytes
+                .checked_add(write.text.len())
+                .ok_or(RecoveryError::Limit("document byte inventory"))?;
+            out.lexical_words = out
+                .lexical_words
+                .checked_add(ccos_core::retrieval::bm25_tokenize(write.text).len())
+                .ok_or(RecoveryError::Limit("document lexical inventory"))?;
+            out.accounting_units = out
+                .accounting_units
+                .checked_add(accounting(write.text))
+                .ok_or(RecoveryError::Limit("document accounting inventory"))?;
+        }
+        Ok(out)
+    }
+
+    /// Append the same verified/bootstrap-only documents to one shared native
+    /// lexical index, after exact tenant/image verification. The host must
+    /// prove disjoint asset identities across shards and discard the entire
+    /// derived candidate on error. Indexing grants no recall permission.
+    pub fn append_verified_bootstrap_documents<E, F, S>(
+        &self,
+        expected_tenant: &ccos_enterprise_tenancy::TenantId,
+        expected_image: [u8; 32],
+        memory: &mut GovernedDocumentMemory<E, F, S>,
+    ) -> Result<usize, RecoveryError>
+    where
+        E: Encoder,
+        F: Fn() -> E,
+        S: IngestScorer,
+    {
+        if expected_tenant != &self.authority.projection().tenant || expected_image != self.digest {
+            return Err(RecoveryError::GovernanceMismatch);
+        }
+        let mut indexed = 0usize;
+        for row in &self.records {
+            let Some(write) = self.verified_bootstrap_document(row)? else {
+                continue;
+            };
+            memory
+                .insert_document(TenantScope::new(expected_tenant.clone(), write))
+                .map_err(|_| RecoveryError::Invalid("verified bootstrap shard index failed"))?;
+            indexed += 1;
+        }
+        Ok(indexed)
     }
 
     /// Rebuild a tenant/space text index from this generation's governed assets.

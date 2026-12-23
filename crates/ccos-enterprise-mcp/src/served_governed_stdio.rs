@@ -39,6 +39,7 @@ struct GovernedContextArguments {
 enum GovernedRead {
     Context(GovernedContextArguments),
     DocumentRecall(DocumentRecallArguments),
+    Sharded(DocumentRecallArguments),
     Connections(ReadMode, ConnectionArguments),
     Advanced(AdvancedArguments),
 }
@@ -90,7 +91,12 @@ impl Server {
         let cost_bounded = request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL;
         let connection = connection_mode(&request.tool);
         let advanced = advanced_kind(&request.tool);
-        let parsed = if let Some(kind) = advanced {
+        let sharded = request.tool == SHARDED_TOOL;
+        let parsed = if sharded {
+            GovernedRead::Sharded(
+                parse_document_recall_arguments(arguments).map_err(|e| (-32602, e.to_string()))?,
+            )
+        } else if let Some(kind) = advanced {
             GovernedRead::Advanced(
                 parse_advanced_arguments(kind, arguments).map_err(|error| (-32602, error))?,
             )
@@ -107,8 +113,8 @@ impl Server {
         } else {
             GovernedRead::Context(parse_arguments(arguments).map_err(|error| (-32602, error))?)
         };
-        if cost_bounded
-            && !matches!(&parsed, GovernedRead::DocumentRecall(args) if args.result_json_limit.is_some())
+        if (cost_bounded || sharded)
+            && !matches!(&parsed, GovernedRead::DocumentRecall(args) | GovernedRead::Sharded(args) if args.result_json_limit.is_some())
         {
             return Err((
                 -32602,
@@ -128,7 +134,9 @@ impl Server {
             request,
             model: &meta.model,
             cost_tokens: self.config.call_cost_tokens,
-            variant: if let Some(kind) = advanced {
+            variant: if sharded {
+                Some(AdvancedQPageVariant::MultiTenantFederated)
+            } else if let Some(kind) = advanced {
                 Some(advanced_variant(kind))
             } else if connection.is_some() {
                 Some(AdvancedQPageVariant::Hierarchical)
@@ -191,6 +199,7 @@ impl Server {
                         self.read_governed_connections(request, *mode, *parsed)
                     }
                     GovernedRead::Advanced(parsed) => self.read_governed_advanced(request, parsed),
+                    GovernedRead::Sharded(parsed) => self.read_governed_sharded(request, parsed),
                 };
                 let (success, output_sha256) = match &result {
                     Ok(value) => (
@@ -294,6 +303,23 @@ impl Server {
             }
         }
         Ok(response)
+    }
+
+    fn read_governed_sharded(
+        &mut self,
+        request: &GatewayRequest,
+        parsed: &DocumentRecallArguments,
+    ) -> Result<Value, String> {
+        let tenant = TenantId::validated(&request.tenant).ok_or("invalid shard tenant")?;
+        let primary = self
+            .governed_memory
+            .as_ref()
+            .ok_or("primary shard unavailable")?;
+        let shards = self
+            .sharded_recall
+            .as_mut()
+            .ok_or("shard set unavailable")?;
+        shards.recall(self.front_door.deployment(), primary, &tenant, parsed)
     }
 
     fn read_governed_connections(

@@ -1,0 +1,63 @@
+name: Package
+
+# Builds and exercises the installable archive and the container image.
+# Nothing is published: the archive is a short-lived workflow artifact and the
+# image is discarded (charter §45).
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .dockerignore
+      - .github/workflows/package.yml
+      - Cargo.lock
+      - Dockerfile
+      - crates/ccos-enterprise-backup/**
+      - crates/ccos-enterprise-mcp/**
+      - crates/ccos-enterprise-octasoma/**
+      - scripts/package-release.sh
+      - scripts/smoke-installed.sh
+      - scripts/third-party-notices.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  archive:
+    # The oldest hosted image sets the minimum glibc of the archive.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Build the archive
+        run: scripts/package-release.sh dist
+      - name: Install from the archive alone and run the operator path
+        run: |
+          (cd dist && sha256sum -c ./*.sha256)
+          mkdir "$RUNNER_TEMP/installed"
+          tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/installed"
+          scripts/smoke-installed.sh "$RUNNER_TEMP/installed/bin/ccos-enterprise"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccos-enterprise-archive
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t ccos-enterprise .
+      - name: Run the operator path as the image's own user, without network
+        run: |
+          mkdir -m 0777 "$RUNNER_TEMP/smoke"
+          WORK="$RUNNER_TEMP/smoke" VIEW=/smoke scripts/smoke-installed.sh \
+            docker run --rm -i --init --network none \
+            -v "$RUNNER_TEMP/smoke:/smoke" ccos-enterprise

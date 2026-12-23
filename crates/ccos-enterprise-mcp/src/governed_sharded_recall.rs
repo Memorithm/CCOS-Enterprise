@@ -2,21 +2,19 @@
 //! exclusive provider owners and exact independently pinned generations. A
 //! merged, validated authority and one native lexical index give global BM25
 //! statistics, not an approximation obtained by merging local scores.
-use crate::{
-    document_recall_result, governed_document_recall_tool_spec, recall_governed_documents,
-    DocumentRecallArguments,
-};
+use crate::{document_recall_result, governed_document_recall_tool_spec, DocumentRecallArguments};
+use ccos_enterprise_docmemory::DocumentRecallQuery;
 use ccos_enterprise_ingest::doc_index::{lexical_only_memory, LexicalDocumentMemory};
 use ccos_enterprise_memory::{
-    encode_governed_memory_projection, GovernedMemoryProjection, GovernedRecallTrustPolicy,
-    MemoryAssetId, MemoryLineageGraph,
+    encode_governed_memory_projection, GovernedMemoryProjection, GovernedMemorySnapshot,
+    GovernedRecallTrustPolicy, MemoryAssetId, MemoryLineageGraph,
 };
 use ccos_enterprise_provider_adapter::{
     generation::ProviderGenerationStore, recovery::BootstrapDocumentInventory,
 };
 use ccos_enterprise_qpages::AdvancedQPageVariant;
 use ccos_enterprise_runtime::Deployment;
-use ccos_enterprise_tenancy::TenantId;
+use ccos_enterprise_tenancy::{TenantId, TenantScope};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -77,7 +75,7 @@ struct SourcePin {
 pub struct ShardedRecall {
     primary: ShardPin,
     _extra_owners: Vec<ProviderGenerationStore>,
-    projection: GovernedMemoryProjection,
+    snapshot: GovernedMemorySnapshot,
     sources: BTreeMap<MemoryAssetId, SourcePin>,
     labels: Vec<String>,
     pins: Vec<ShardPin>,
@@ -248,8 +246,10 @@ impl ShardedRecall {
         }
         let all: Vec<_> = std::iter::once(primary).chain(&owners).collect();
         let projection = merge_projections(tenant, all.iter().map(|s| s.governance()))?;
-        let encoded = encode_governed_memory_projection(&projection).map_err(|e| e.to_string())?;
-        if <[u8; 32]>::from(Sha256::digest(encoded)) != manifest.union_projection_sha256 {
+        let snapshot = GovernedMemorySnapshot::new(projection).map_err(|e| e.to_string())?;
+        if <[u8; 32]>::from(Sha256::digest(snapshot.canonical_bytes()))
+            != manifest.union_projection_sha256
+        {
             return Err("union projection digest mismatch".into());
         }
         let mut stats = BootstrapDocumentInventory::default();
@@ -314,7 +314,7 @@ impl ShardedRecall {
         Ok(Self {
             primary: manifest.primary,
             _extra_owners: owners,
-            projection,
+            snapshot,
             sources,
             labels,
             pins,
@@ -325,7 +325,7 @@ impl ShardedRecall {
         })
     }
     pub fn is_current(&self, primary: &ProviderGenerationStore, tenant: &TenantId) -> bool {
-        &self.projection.tenant == tenant
+        &self.snapshot.projection().tenant == tenant
             && primary.tenant() == tenant
             && primary.generation() == self.primary.generation
             && primary.recovered().digest() == self.primary.image_sha256
@@ -346,16 +346,40 @@ impl ShardedRecall {
         let limit = args
             .result_json_limit
             .ok_or("shard recall requires result_max_json_bytes")?;
-        let assembly = recall_governed_documents(
-            &mut self.index,
-            tenant,
-            &self.projection,
-            GovernedRecallTrustPolicy::VerifiedOnly,
-            &args.query,
-            args.k,
-            args.context_budget,
-        )
-        .map_err(|e| e.to_string())?;
+        // The generation-pinned union cannot change while this owner is live.
+        // Reuse the existing validated immutable authority, not cached admission:
+        // each returned observation still crosses the verified-only lineage,
+        // trust, tenant, payload and context-budget checks on every request.
+        let loadout = self
+            .snapshot
+            .projection()
+            .loadout
+            .bootstrap_loadout()
+            .map_err(|e| e.to_string())?
+            .ok_or("no shard bootstrap loadout")?;
+        let observations = self
+            .index
+            .recall_documents(TenantScope::new(
+                tenant.clone(),
+                DocumentRecallQuery {
+                    text: &args.query,
+                    k: args.k,
+                    loadout: &loadout,
+                },
+            ))
+            .map_err(|e| e.to_string())?;
+        let admitted = self
+            .snapshot
+            .admit(
+                tenant,
+                GovernedRecallTrustPolicy::VerifiedOnly,
+                observations,
+            )
+            .map_err(|e| e.to_string())?;
+        let assembly = self
+            .snapshot
+            .assemble(admitted, args.context_budget)
+            .map_err(|e| e.to_string())?;
         let mut result = document_recall_result(&assembly);
         let structured = result
             .get_mut("structuredContent")

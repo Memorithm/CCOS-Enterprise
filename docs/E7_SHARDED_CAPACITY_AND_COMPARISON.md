@@ -118,3 +118,20 @@ source-only synthetic provider mocks, no production dependency graph claim.
 Exact hosted full workspace, actual small stdio and large qualification are
 required before a served capacity claim. Preserve current privacy, retention
 and production gates.
+
+## Served baseline and immutable authority optimization
+
+Initial exact candidate eed78bd63bd24403d81fdbfd33bc13c1c492f1c4,
+[hosted qualification](https://github.com/Memorithm/CCOS-Enterprise/actions/runs/51376526975),
+actually served the 47,797-page two-root index: 24/24 unique ID hits,
+p50 641,623 us, p95 665,030 us; child RSS 443,432 KiB, HWM 492,368 KiB,
+provision 3,735 ms and spawn-to-tools 2,354 ms. This is a substantial
+end-to-end cost compared to the isolated lexical component, not a basis
+for a performance claim. The first implementation re-encoded the immutable
+union authority during recall admission and assembly. Reuse the existing
+owned GovernedMemorySnapshot instead, with exact union pin checked at startup
+and current generation and policy checks before every query. Crucially this
+caches validation of immutable metadata, not authentication, per-item admission,
+trust, evidence, payload, budget or permission decisions. The same actual
+small and 8M served tests must be rerun and latency/RSS measured again;
+until then the magnitude of the optimization is unproven.

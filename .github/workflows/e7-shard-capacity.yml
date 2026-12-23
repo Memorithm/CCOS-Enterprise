@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'crates/ccos-enterprise-mcp/tests/governed_shard_capacity_stdio.rs'
+      - 'crates/ccos-enterprise-mcp/src/governed_sharded_recall.rs'
       - '.github/workflows/e7-shard-capacity.yml'
 permissions:
   contents: read

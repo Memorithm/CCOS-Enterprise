@@ -40,7 +40,7 @@ Two different things are both called "license"; do not confuse them:
 A commercial engagement typically includes both: the commercial copyright license
 (§2) and Pro tokens for your deployments. Issuing tokens (vendor side: keygen,
 signing, key embedding) and installing them (customer side) are documented in
-[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) §4–§4c.
+[`core/docs/DEPLOYMENT.md`](core/docs/DEPLOYMENT.md) §4–§4c.
 
 ## 3. Copyright
 

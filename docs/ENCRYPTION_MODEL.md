@@ -1,10 +1,16 @@
 # Encryption Model
 
-- **At rest**: CCPS envelopes (Core) are the sealed unit. Per-tenant KMS
-  wrapping at the Enterprise storage layer is **not implemented** in this
-  tree; tenant isolation today is path/key namespacing plus admission gates,
-  not a distinct wrapping key per tenant. Do not read this document as a
-  claim that a KMS is already wired.
+- **At rest**: CCPS envelopes (Core) are the sealed unit of Core artifacts.
+  The governed document provider can additionally be provisioned with tenant
+  envelope encryption, whose data keys are wrapped by Vault Transit; see
+  [Tenant envelope encryption](TENANT_ENVELOPE_KMS.md). It covers the provider
+  root only. Other state (governance, audit, execution journals, Core memory)
+  is protected by operator-managed volume encryption, which the
+  [production data-at-rest profile](DATA_AT_REST_PRODUCTION.md) requires to be
+  declared.
+- **Default installation**: `ccos-enterprise init` creates a **plaintext** home
+  and does not configure Vault. Tenant isolation is then path namespacing plus
+  admission gates; use an encrypted disk. See [Deployment](DEPLOYMENT.md).
 - **In transit**: TLS terminated at the reverse proxy; internal listeners are
   loopback-only (same posture as the license server).
 - **Key management**: build-time public-key baking (Core `build.rs` keyring);

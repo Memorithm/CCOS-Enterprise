@@ -16,6 +16,7 @@
 
 pub mod accepted_write;
 pub mod generation;
+pub mod operator_review;
 pub mod recovery;
 
 use std::collections::{BTreeMap, BTreeSet};

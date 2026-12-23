@@ -15,3 +15,6 @@ core/fuzz/coverage/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Local output of scripts/package-release.sh
+dist/

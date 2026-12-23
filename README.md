@@ -26,6 +26,19 @@ The project is written primarily in Rust and keeps **authority separate from sim
 
 > **Research position.** CCOS Enterprise is being evaluated against strong RAG baselines under a reproducible protocol. The repository does **not** currently claim that CCOS is superior to modern RAG end to end. See [RAG Comparative Campaign](docs/RAG_COMPARATIVE_CAMPAIGN.md).
 
+## Install and try it
+
+```bash
+export CCOS_ENTERPRISE_HOME="$HOME/ccos-support"
+ccos-enterprise init --org acme --tenant support --actor assistant
+ccos-enterprise documents import ./handbook --verify --reason "Approved handbook"
+ccos-enterprise client-config   # entry to paste into a standard MCP client
+```
+
+The [Quickstart](docs/QUICKSTART.md) goes from the build to a connected assistant.
+[Installing and operating](docs/DEPLOYMENT.md) covers containers, backup, security and
+the current limits: one host, one tenant, one client at a time, pre-release formats.
+
 ---
 
 ## Why CCOS Enterprise
@@ -205,7 +218,7 @@ Selected crates:
 | `ccos-enterprise-envelope` | tenant envelope encryption |
 | `ccos-enterprise-backup` | backup manifests and restore gates |
 | `ccos-enterprise-observability` | bounded metrics and audit correlation |
-| `ccos-enterprise-mcp` | governed MCP front door and stdio server |
+| `ccos-enterprise-mcp` | governed MCP front door, stdio server and the `ccos-enterprise` operator command |
 | `tests/ccos-enterprise-conformance` | composed product and adversarial tests |
 
 ---
@@ -256,6 +269,8 @@ CI definitions live in [`.github/workflows`](.github/workflows).
 
 | Area | Primary document |
 |---|---|
+| Installation | [QUICKSTART.md](docs/QUICKSTART.md) |
+| Operation, containers, limits | [DEPLOYMENT.md](docs/DEPLOYMENT.md) |
 | Enterprise security model | [ENTERPRISE_SECURITY_MODEL.md](docs/ENTERPRISE_SECURITY_MODEL.md) |
 | Knowledge architecture | [KNOWLEDGE_PLANE_ARCHITECTURE.md](docs/KNOWLEDGE_PLANE_ARCHITECTURE.md) |
 | Governed memory store | [GOVERNED_MEMORY_STORE_CONTRACT.md](docs/GOVERNED_MEMORY_STORE_CONTRACT.md) |

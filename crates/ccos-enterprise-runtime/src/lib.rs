@@ -1932,6 +1932,136 @@ impl Deployment {
         plan_serialized(&state.qpages, &state.variant_policy, pages, budget)
     }
 
+    /// Domain-separated stable binding used by an Enterprise-owned connection
+    /// snapshot. It is an identity digest, not a credential.
+    pub fn connection_tenant_digest(tenant: &TenantId) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"ccos.enterprise.connections/tenant/v1\0");
+        digest.update(tenant.as_str().as_bytes());
+        digest.finalize().into()
+    }
+
+    /// Connection metadata uses both hierarchical and temporal policy gates;
+    /// the static route still requires ordinary request admission.
+    pub fn connection_policy_active(&self, tenant: &TenantId) -> bool {
+        use ccos_enterprise_qpages::policy::ActivationDecision;
+        self.tenants.get(tenant).is_some_and(|state| {
+            state.variant_policy.validate().is_ok()
+                && [
+                    AdvancedQPageVariant::Hierarchical,
+                    AdvancedQPageVariant::TemporalWindowed,
+                ]
+                .iter()
+                .all(|variant| {
+                    state.qpages.is_active(*variant)
+                        && state.variant_policy.evaluate(*variant) == ActivationDecision::Allowed
+                })
+        })
+    }
+
+    pub fn qpage_variant_active(&self, tenant: &TenantId, variant: AdvancedQPageVariant) -> bool {
+        use ccos_enterprise_qpages::policy::ActivationDecision;
+        self.tenants.get(tenant).is_some_and(|state| {
+            state.variant_policy.validate().is_ok()
+                && state.qpages.is_active(variant)
+                && state.variant_policy.evaluate(variant) == ActivationDecision::Allowed
+        })
+    }
+
+    /// Open an independently authenticated connection snapshot using the
+    /// actual tenant registry and policy. The governed host must provide the
+    /// current exact checkpoint, projection and provider image identities.
+    pub fn open_connection_index(
+        &self,
+        tenant: &TenantId,
+        scope: ccos_enterprise_qpages::connections::Scope,
+        snapshot: ccos_enterprise_qpages::connections::Snapshot,
+    ) -> Result<
+        ccos_enterprise_qpages::connections::ConnectionIndex,
+        ccos_enterprise_qpages::connections::Error,
+    > {
+        use ccos_enterprise_qpages::connections::{ConnectionIndex, Error};
+        if scope.tenant != Self::connection_tenant_digest(tenant) {
+            return Err(Error::ScopeMismatch);
+        }
+        let state = self.tenants.get(tenant).ok_or(Error::NotAdmitted)?;
+        ConnectionIndex::from_snapshot(&state.qpages, &state.variant_policy, scope, snapshot)
+    }
+
+    /// Read-only metadata planning. No authorization is granted here: a
+    /// caller must already have passed the composed gateway for the tenant
+    /// and validate source/body receipts before publishing a relationship.
+    pub fn plan_connections(
+        &self,
+        tenant: &TenantId,
+        index: &ccos_enterprise_qpages::connections::ConnectionIndex,
+        mode: ccos_enterprise_qpages::connections::ReadMode,
+        query: ccos_enterprise_qpages::connections::Query,
+        authority: &ccos_enterprise_qpages::connections::Authority<'_>,
+    ) -> Result<ccos_enterprise_qpages::connections::Plan, ccos_enterprise_qpages::connections::Error>
+    {
+        use ccos_enterprise_qpages::connections::{Error, ReadMode};
+        if query.scope.tenant != Self::connection_tenant_digest(tenant) {
+            return Err(Error::ScopeMismatch);
+        }
+        let state = self.tenants.get(tenant).ok_or(Error::NotAdmitted)?;
+        match mode {
+            ReadMode::Active => {
+                index.active_plan(&state.qpages, &state.variant_policy, query, authority)
+            }
+            ReadMode::DormantPreview => {
+                index.dormant_preview(&state.qpages, &state.variant_policy, query, authority)
+            }
+            ReadMode::Historical => {
+                index.historical_plan(&state.qpages, &state.variant_policy, query, authority)
+            }
+        }
+    }
+
+    /// Build and query actual advanced QPage indexes only under the current
+    /// tenant-owned registry and policy. The governed host supplies already
+    /// verified evidence metadata, never a model-provided authority list.
+    pub fn open_evidence_qpages(
+        &self,
+        tenant: &TenantId,
+        scope: ccos_enterprise_qpages::connections::Scope,
+        authority: &ccos_enterprise_qpages::connections::Authority<'_>,
+        inputs: ccos_enterprise_qpages::served_evidence::Inputs,
+    ) -> Result<
+        ccos_enterprise_qpages::served_evidence::EvidenceIndex,
+        ccos_enterprise_qpages::served_evidence::Error,
+    > {
+        use ccos_enterprise_qpages::served_evidence::{Error, EvidenceIndex};
+        if scope.tenant != Self::connection_tenant_digest(tenant) {
+            return Err(Error::ScopeMismatch);
+        }
+        let state = self.tenants.get(tenant).ok_or(Error::ScopeMismatch)?;
+        EvidenceIndex::build(
+            &state.qpages,
+            &state.variant_policy,
+            scope,
+            authority,
+            inputs,
+        )
+    }
+    pub fn plan_evidence_qpages(
+        &self,
+        tenant: &TenantId,
+        index: &ccos_enterprise_qpages::served_evidence::EvidenceIndex,
+        authority: &ccos_enterprise_qpages::connections::Authority<'_>,
+        query: ccos_enterprise_qpages::served_evidence::Query<'_>,
+    ) -> Result<
+        ccos_enterprise_qpages::served_evidence::ResultPlan,
+        ccos_enterprise_qpages::served_evidence::Error,
+    > {
+        use ccos_enterprise_qpages::served_evidence::Error;
+        if authority.scope.tenant != Self::connection_tenant_digest(tenant) {
+            return Err(Error::ScopeMismatch);
+        }
+        let state = self.tenants.get(tenant).ok_or(Error::ScopeMismatch)?;
+        index.query(&state.qpages, &state.variant_policy, authority, query)
+    }
+
     /// The tenant's active model: the single model the deployment governs
     /// calls against. `None` when no model has been selected.
     pub fn tenant_active_model(&self, tenant: &TenantId) -> Option<String> {

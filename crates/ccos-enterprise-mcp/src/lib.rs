@@ -55,6 +55,8 @@ pub use document_ranking::{
     DocumentRanker, DocumentRankingConfigError, DocumentRankingMode, EncodedDocumentMemory,
     ServedDocumentMemory, ServedIndexMut, SharedEncoder, DEFAULT_FUSED_ALPHA, DEFAULT_FUSED_POOL,
 };
+pub mod governed_advanced_qpages;
+pub mod governed_connections;
 pub mod governed_context_tool;
 pub mod governed_document_recall;
 pub use governed_document_recall::{

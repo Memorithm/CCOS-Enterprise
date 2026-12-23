@@ -172,7 +172,11 @@ impl ServerProcess {
             .env_remove("CCOS_ENTERPRISE_ENVELOPE_CONFIG")
             .env_remove("CCOS_ENTERPRISE_EVIDENCE_KNOWLEDGE_ROOT")
             .env_remove("CCOS_ENTERPRISE_SOURCE_BLOBS_ROOT")
-            .env_remove("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED");
+            .env_remove("CCOS_ENTERPRISE_BOOTSTRAP_COST_BOUNDED")
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_CATALOG")
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_CATALOG_SHA256")
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_CHECKPOINT_SHA256")
+            .env_remove("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT");
         for name in [
             "CCOS_ENTERPRISE_DOCUMENT_RANKING",
             "CCOS_ENTERPRISE_DOCUMENT_ENCODER_DIR",
@@ -1250,4 +1254,295 @@ fn e4_paired_qpage_stdio_population_and_restart() {
             "scope": "synthetic_real_served_route_not_rag_or_model_quality"
         })
     );
+}
+
+#[test]
+fn governed_connection_routes_are_opt_in_and_keep_exact_generation_and_source_authority() {
+    use ccos_enterprise_mcp::governed_advanced_qpages::{
+        CAUSAL_TOOL, HIERARCHICAL_TOOL, TEMPORAL_TOOL,
+    };
+    use ccos_enterprise_mcp::governed_connections::{
+        source_proof_pin, ACTIVE_CONNECTIONS_TOOL, DORMANT_CONNECTIONS_TOOL,
+        HISTORICAL_CONNECTIONS_TOOL,
+    };
+    use ccos_enterprise_qpages::connections::{
+        Key, Relation, Scope, Snapshot, Tier, Transition, Version,
+    };
+    use ccos_enterprise_runtime::Deployment;
+    use sha2::{Digest, Sha256};
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let mut projection = authority();
+    projection.loadout = MemoryLoadoutPlan::new([MemoryLoadoutBinding::new(
+        MemorySpace::Tenant,
+        100,
+        MemoryUsageMode::BootstrapAndOnDemand,
+    )
+    .unwrap()])
+    .unwrap();
+    let store =
+        ProviderGenerationStore::initialize(&provider, projection.clone(), config(), &records())
+            .unwrap();
+    let checkpoint = [7u8; 32];
+    let scope = Scope {
+        tenant: Deployment::connection_tenant_digest(store.tenant()),
+        checkpoint,
+        projection: Sha256::digest(
+            ccos_enterprise_memory::encode_governed_memory_projection(store.governance()).unwrap(),
+        )
+        .into(),
+        provider_image: store.recovered().digest(),
+        provider_generation: store.generation(),
+        expert_count: 25_000,
+    };
+    let sha = |name: &str| -> [u8; 32] { Sha256::digest(text(name).as_bytes()).into() };
+    let source = |name: &str, family: u8| json!({"asset_id":name,"payload_sha256":sha(name),"family":vec![family;32]});
+    let link = |id: u64, to: u32, tier: Tier, name: &str, family: u8| Version {
+        key: Key {
+            id,
+            from: 1,
+            to,
+            relation: Relation::Cooperates,
+        },
+        revision: 1,
+        recorded_at: 10,
+        valid_from: 1,
+        valid_until: Some(100),
+        tier,
+        proof: source_proof_pin(name, sha(name), [family; 32]),
+        body_sha256: [20; 32],
+        body_bytes: 128,
+        priority: 5,
+        approval: [90; 32],
+        transition: Transition::Initial,
+    };
+    let mut snapshot = Snapshot {
+        schema_version: 1,
+        scope,
+        epoch: 4,
+        versions: vec![
+            link(1, 2, Tier::Active, "active", 31),
+            link(2, 3, Tier::Secondary, "active", 31),
+            link(3, 4, Tier::Tertiary, "quarantined", 32),
+            link(4, 5, Tier::Quaternary, "offloadout", 33),
+        ],
+    };
+    let active_proof = source_proof_pin("active", sha("active"), [31; 32]);
+    let excluded_proof = source_proof_pin("quarantined", sha("quarantined"), [32; 32]);
+    let offloadout_proof = source_proof_pin("offloadout", sha("offloadout"), [33; 32]);
+    let temporal = |id, recorded_from, recorded_until: Option<i64>, proof| json!({"id":id,"claim":1,"valid_from":0,"valid_until":null,"recorded_from":recorded_from,"recorded_until":recorded_until,"proof":proof});
+    let edge = |id, source, target, relation, proof| json!({"id":id,"source":source,"target":target,"relation":relation,"cost":1,"proof":proof});
+    let advanced = json!({"temporal":[temporal(101,0,Some(20),active_proof),temporal(102,20,None,active_proof),temporal(103,20,None,active_proof),temporal(104,0,None,excluded_proof)],"events":[{"id":1,"time":1},{"id":2,"time":2},{"id":3,"time":3}],"edges":[edge(201,1,2,"observed_support",active_proof),edge(202,2,3,"observed_support",active_proof),edge(203,1,3,"observed_objection",active_proof),edge(204,1,3,"hypothetical",active_proof),edge(205,1,3,"observed_support",excluded_proof)],"hierarchy":[{"id":301,"group":1,"proof":active_proof},{"id":302,"group":1,"proof":excluded_proof},{"id":303,"group":1,"proof":offloadout_proof}]});
+    let bytes=serde_json::to_vec(&json!({"schema_version":1,"snapshot":snapshot,"sources":[source("active",31),source("quarantined",32),source("offloadout",33)],"advanced":advanced})).unwrap();
+    let catalog_path = root.0.join("connections.json");
+    std::fs::write(&catalog_path, &bytes).unwrap();
+    let catalog_hash: [u8; 32] = Sha256::digest(&bytes).into();
+    let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let catalog_hash = hex(catalog_hash);
+    let checkpoint_hash = hex(checkpoint);
+    drop(store);
+    let (token, public) = token();
+    let arguments = json!({"from":1,"known_at":10,"valid_at":10,"max_candidates":8,"max_returned":8,"max_body_bytes":4096,"result_max_json_bytes":16384});
+    let request = |rid: u64, tool: &str| {
+        let mut msg = call(
+            rid,
+            "acme",
+            &format!("connections-{rid}"),
+            arguments.clone(),
+        );
+        msg["params"]["name"] = json!(tool);
+        msg
+    };
+    let state_off = root.0.join("off");
+    let mut off = ServerProcess::spawn(&state_off, &provider, &token, &public);
+    let listed = off.request(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":null}));
+    assert!(!listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == ACTIVE_CONNECTIONS_TOOL));
+    assert_eq!(
+        off.request(request(1, ACTIVE_CONNECTIONS_TOOL))["result"]["isError"],
+        true
+    );
+    off.stop();
+    let state = root.0.join("enabled");
+    let env = [
+        (
+            "CCOS_ENTERPRISE_CONNECTION_CATALOG",
+            catalog_path.to_str().unwrap(),
+        ),
+        (
+            "CCOS_ENTERPRISE_CONNECTION_CATALOG_SHA256",
+            catalog_hash.as_str(),
+        ),
+        (
+            "CCOS_ENTERPRISE_CONNECTION_CHECKPOINT_SHA256",
+            checkpoint_hash.as_str(),
+        ),
+        ("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT", "25000"),
+        ("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE", "development"),
+    ];
+    let mut server = ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &env);
+    let listed =
+        server.request(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":null}));
+    for tool in [
+        ACTIVE_CONNECTIONS_TOOL,
+        DORMANT_CONNECTIONS_TOOL,
+        HISTORICAL_CONNECTIONS_TOOL,
+        TEMPORAL_TOOL,
+        CAUSAL_TOOL,
+        HIERARCHICAL_TOOL,
+    ] {
+        assert!(listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == tool));
+    }
+    let ordinary = server.request(request(2, ACTIVE_CONNECTIONS_TOOL));
+    let dormant = server.request(request(3, DORMANT_CONNECTIONS_TOOL));
+    let historical = server.request(request(4, HISTORICAL_CONNECTIONS_TOOL));
+    let extract_ids = |v: &Value| -> Vec<u64> {
+        assert_ne!(v["result"]["isError"], true, "{v}");
+        assert_eq!(v["result"]["structuredContent"]["actual_body_reads"], 0);
+        assert_eq!(
+            v["result"]["structuredContent"]["publication"],
+            "preview_only"
+        );
+        v["result"]["structuredContent"]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["key"]["id"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(extract_ids(&ordinary), [1]);
+    assert_eq!(extract_ids(&dormant), [2]);
+    assert_eq!(extract_ids(&historical), [1, 2]);
+    let advanced_request = |rid: u64, tool: &str, args: Value| {
+        let mut msg = call(rid, "acme", &format!("qpage-{rid}"), args);
+        msg["params"]["name"] = json!(tool);
+        msg
+    };
+    let before = server.request(advanced_request(
+        101,
+        TEMPORAL_TOOL,
+        json!({"valid_at":1,"known_at":19,"max_matches":16,"result_max_json_bytes":16384}),
+    ));
+    let after = server.request(advanced_request(
+        102,
+        TEMPORAL_TOOL,
+        json!({"valid_at":1,"known_at":20,"max_matches":16,"result_max_json_bytes":16384}),
+    ));
+    assert_eq!(
+        before["result"]["structuredContent"]["plan"]["hits"][0]["id"],
+        101
+    );
+    assert_eq!(
+        before["result"]["structuredContent"]["plan"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        after["result"]["structuredContent"]["plan"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        after["result"]["structuredContent"]["plan"]["multiple_records"],
+        json!([1])
+    );
+    let causal=server.request(advanced_request(103,CAUSAL_TOOL,json!({"source":1,"target":3,"max_hops":3,"max_examined_edges":32,"max_states":32,"result_max_json_bytes":16384})));
+    assert_eq!(
+        causal["result"]["structuredContent"]["plan"]["support"]["edges"][0]["id"],
+        201
+    );
+    assert_eq!(
+        causal["result"]["structuredContent"]["plan"]["support"]["edges"][1]["id"],
+        202
+    );
+    assert_eq!(
+        causal["result"]["structuredContent"]["plan"]["objection"]["edges"][0]["id"],
+        203
+    );
+    let hierarchical=server.request(advanced_request(104,HIERARCHICAL_TOOL,json!({"query":"quarterly active","k":8,"max_nodes":32,"max_leaves":32,"result_max_json_bytes":16384})));
+    assert_eq!(
+        hierarchical["result"]["structuredContent"]["plan"]["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        hierarchical["result"]["structuredContent"]["plan"]["hits"][0]["id"],
+        301
+    );
+    assert_eq!(
+        hierarchical["result"]["structuredContent"]["plan"]["hits"][0]["score"],
+        2
+    );
+    let mut foreign = request(5, ACTIVE_CONNECTIONS_TOOL);
+    foreign["params"]["_meta"]["ccos"]["tenant_id"] = json!("globex");
+    let denied = server.request(foreign);
+    assert!(denied.get("error").is_some() || denied["result"]["isError"] == true);
+    let mut small = request(6, DORMANT_CONNECTIONS_TOOL);
+    small["params"]["arguments"]["result_max_json_bytes"] = json!(1);
+    assert_eq!(server.request(small)["result"]["isError"], true);
+    server.stop();
+    let mut restart = ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &env);
+    let repeated = restart.request(request(7, DORMANT_CONNECTIONS_TOOL));
+    assert_eq!(dormant["result"], repeated["result"]);
+    restart.stop();
+    // Advancing the actual provider invalidates the operator-pinned catalog.
+    let store =
+        ProviderGenerationStore::open(&provider, TenantId::validated("acme").unwrap()).unwrap();
+    let mut newer = projection;
+    newer.graph.invalidate(&id("active")).unwrap();
+    let newer_store = store.advance(newer, config(), &records()).unwrap();
+    snapshot.scope.provider_generation = newer_store.generation();
+    snapshot.scope.provider_image = newer_store.recovered().digest();
+    snapshot.scope.projection = Sha256::digest(
+        ccos_enterprise_memory::encode_governed_memory_projection(newer_store.governance())
+            .unwrap(),
+    )
+    .into();
+    drop(newer_store);
+    let failed = ServerProcess::command(&state, &provider, &token, &public, &env)
+        .output()
+        .unwrap();
+    assert!(
+        !failed.status.success(),
+        "stale connection manifest must refuse startup"
+    );
+    // Explicit operator re-pinning preserves link identity/history but the
+    // currently invalidated evidence cannot appear, even in an as-known read.
+    let rebound=serde_json::to_vec(&json!({"schema_version":1,"snapshot":snapshot,"sources":[source("active",31),source("quarantined",32),source("offloadout",33)],"advanced":advanced})).unwrap();
+    std::fs::write(&catalog_path, &rebound).unwrap();
+    let rebound_hash = hex(Sha256::digest(&rebound).into());
+    let mut env_rebound = env;
+    env_rebound[1].1 = rebound_hash.as_str();
+    let mut current =
+        ServerProcess::spawn_with_env(&state, &provider, &token, &public, None, &env_rebound);
+    for (rid, tool) in [
+        (8, ACTIVE_CONNECTIONS_TOOL),
+        (9, DORMANT_CONNECTIONS_TOOL),
+        (10, HISTORICAL_CONNECTIONS_TOOL),
+    ] {
+        assert!(extract_ids(&current.request(request(rid, tool))).is_empty());
+    }
+    let listed =
+        current.request(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":null}));
+    for tool in [TEMPORAL_TOOL, CAUSAL_TOOL, HIERARCHICAL_TOOL] {
+        assert!(!listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == tool));
+    }
+    current.stop();
 }

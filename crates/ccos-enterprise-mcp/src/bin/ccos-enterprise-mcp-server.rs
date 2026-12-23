@@ -143,10 +143,23 @@ struct RestoreEvidence<'a> {
     backup_receipt_paths: &'a [PathBuf],
 }
 
+use ccos_enterprise_mcp::governed_advanced_qpages::{
+    advanced_kind, advanced_tool_spec, advanced_variant, ADVANCED_TOOLS,
+};
+use ccos_enterprise_mcp::governed_connections::{
+    connection_mode, connection_tool_spec, govern_connection_catalog, ExpectedCatalog,
+    GovernedConnectionCatalog, CONNECTION_TOOLS, MAX_CATALOG_BYTES,
+};
 use ccos_enterprise_mcp::governed_qpage_result::{
     governed_cost_bounded_tool_spec, GOVERNED_COST_BOUNDED_RECALL_TOOL,
 };
 use ccos_enterprise_qpages::AdvancedQPageVariant;
+
+#[derive(Debug, Clone)]
+struct ConnectionStartup {
+    path: PathBuf,
+    expected: ExpectedCatalog,
+}
 
 #[derive(Debug, Clone)]
 struct Config {
@@ -167,6 +180,7 @@ struct Config {
     /// Explicit operator flag for a new deployment only. No silent widening of
     /// restored authority; read requests still pass the durable variant gate.
     bootstrap_cost_bounded: bool,
+    connection_catalog: Option<ConnectionStartup>,
 }
 
 impl Config {
@@ -215,6 +229,23 @@ impl Config {
                     .into(),
             ),
         };
+        let connection_catalog=match(std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CATALOG"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CATALOG_SHA256"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_CHECKPOINT_SHA256"),std::env::var_os("CCOS_ENTERPRISE_CONNECTION_EXPERT_COUNT")){
+            (None,None,None,None)=>None,
+            (Some(path),Some(catalog),Some(checkpoint),Some(count)) if governed_memory_root.is_some() && envelope.is_none() && !path.is_empty()=>{
+                let catalog=catalog.to_str().ok_or("connection catalog digest is not UTF-8")?;
+                let checkpoint=checkpoint.to_str().ok_or("connection checkpoint digest is not UTF-8")?;
+                let expert_count=count.to_str().ok_or("connection expert count is not UTF-8")?.parse::<u32>().map_err(|_|"invalid connection expert count")?;
+                if expert_count==0 || expert_count>1_000_000{return Err("connection expert count exceeds ceiling".into());}
+                Some(ConnectionStartup{path:PathBuf::from(path),expected:ExpectedCatalog{catalog_sha256:decode_hex_32(catalog)?,checkpoint_sha256:decode_hex_32(checkpoint)?,expert_count}})
+            }
+            _=>return Err("connection catalog requires all four pins and a plaintext governed provider; encrypted catalog support is not configured".into()),
+        };
+        if connection_catalog.is_some()
+            && data_at_rest_profile_from(std::env::var("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE"))?
+                != "development"
+        {
+            return Err("connection catalog preview is restricted to development profile pending at-rest qualification".into());
+        }
         let state_dir = PathBuf::from(required_env("CCOS_ENTERPRISE_STATE_DIR")?);
         validate_data_at_rest_profile(
             &tenant,
@@ -247,6 +278,7 @@ impl Config {
             evidence_roots,
             document_ranker,
             bootstrap_cost_bounded,
+            connection_catalog,
         })
     }
 }
@@ -1266,6 +1298,7 @@ struct Server {
     governed_memory: Option<ccos_enterprise_provider_adapter::generation::ProviderGenerationStore>,
     evidence: Option<served_provenance::ServedEvidence>,
     document_index: Option<served_governed_stdio::DocumentIndex>,
+    connection_catalog: Option<GovernedConnectionCatalog>,
     poisoned: Option<String>,
 }
 
@@ -1300,6 +1333,22 @@ impl Server {
                 now()?,
             )?;
         }
+        if config.connection_catalog.is_some() {
+            govern_connection_catalog(&mut deployment);
+            let tenant_id = ccos_enterprise_tenancy::TenantId::validated(&config.tenant)
+                .ok_or("configured connection tenant is not canonical")?;
+            for variant in [
+                AdvancedQPageVariant::Hierarchical,
+                AdvancedQPageVariant::TemporalWindowed,
+                AdvancedQPageVariant::CausalChain,
+            ] {
+                deployment
+                    .tenant_mut(&config.tenant)
+                    .ok_or("configured tenant missing")?
+                    .permit_variant(variant);
+                deployment.activate_variant_governed(&tenant_id, variant, None, now()?)?;
+            }
+        }
         if !deployment.assign(org, actor, ROLE_NAME) {
             return Err("configured actor could not be assigned the DSH memory role".into());
         }
@@ -1333,6 +1382,21 @@ impl Server {
                     != ccos_enterprise_qpages::policy::ActivationDecision::Allowed)
         {
             return Err("cost bounded flag cannot activate an existing tenant; governed policy migration required".into());
+        }
+        if config.connection_catalog.is_some()
+            && [
+                AdvancedQPageVariant::Hierarchical,
+                AdvancedQPageVariant::TemporalWindowed,
+                AdvancedQPageVariant::CausalChain,
+            ]
+            .iter()
+            .any(|variant| {
+                !tenant.qpages.is_active(*variant)
+                    || tenant.variant_policy.evaluate(*variant)
+                        != ccos_enterprise_qpages::policy::ActivationDecision::Allowed
+            })
+        {
+            return Err("connection catalog cannot activate existing tenant policy; explicit governed migration required".into());
         }
         if !tenant.models.0.contains(&config.model) {
             return Err("configured model is absent from durable tenant allowlist".into());
@@ -1370,12 +1434,21 @@ impl Server {
             tool: effect.tool.clone(),
             request_id: effect.request_id.clone(),
         };
+        let connection = connection_mode(&effect.tool).is_some();
+        let advanced = advanced_kind(&effect.tool);
+        if connection || advanced.is_some() {
+            let tenant = ccos_enterprise_tenancy::TenantId::validated(&effect.tenant)
+                .ok_or("invalid connection recovery tenant")?;
+            if !deployment.connection_policy_active(&tenant) {
+                return Err("connection recovery policy no longer permits both variants".into());
+            }
+        }
         match deployment.admit(Call {
             actor: identity,
             request: &request,
             model: &effect.model,
             cost_tokens: effect.cost_tokens,
-            variant: (effect.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL).then_some(AdvancedQPageVariant::CostBounded),
+            variant: if let Some(kind)=advanced{Some(advanced_variant(kind))}else if connection {Some(AdvancedQPageVariant::Hierarchical)} else {(effect.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL).then_some(AdvancedQPageVariant::CostBounded)},
             justification: None,
         }) {
             Outcome::Forwarded | Outcome::Replayed => persist_deployment(store, deployment),
@@ -1448,6 +1521,9 @@ impl Server {
         // static tool mapping. Reapplying the same permission is idempotent.
         govern_skill_catalogue(&mut deployment);
         govern_skill_audit(&mut deployment);
+        if config.connection_catalog.is_some() {
+            govern_connection_catalog(&mut deployment);
+        }
         if config.governed_memory_root.is_some() {
             ccos_enterprise_mcp::govern_governed_context(&mut deployment);
             ccos_enterprise_mcp::govern_governed_document_recall(&mut deployment);
@@ -1539,6 +1615,34 @@ impl Server {
                 served_governed_stdio::DocumentIndex::rebuild(store, &config.document_ranker)
             })
             .transpose()?;
+        let connection_catalog = config
+            .connection_catalog
+            .as_ref()
+            .map(|setup| {
+                let store = governed_memory
+                    .as_ref()
+                    .ok_or("connection catalog requires provider")?;
+                reject_symlink_components(&setup.path, "connection catalog")?;
+                let metadata = fs::symlink_metadata(&setup.path)
+                    .map_err(|e| format!("connection catalog metadata: {e}"))?;
+                if !metadata.is_file() || metadata.len() > MAX_CATALOG_BYTES as u64 {
+                    return Err("connection catalog must be one bounded regular file".into());
+                }
+                let mut bytes = Vec::new();
+                fs::File::open(&setup.path)
+                    .and_then(|file| {
+                        file.take(MAX_CATALOG_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|e| format!("connection catalog read: {e}"))?;
+                GovernedConnectionCatalog::from_bytes(
+                    front_door.deployment(),
+                    store,
+                    setup.expected,
+                    &bytes,
+                )
+            })
+            .transpose()?;
 
         let evidence = config
             .evidence_roots
@@ -1560,6 +1664,7 @@ impl Server {
             governed_memory,
             evidence,
             document_index,
+            connection_catalog,
             poisoned: None,
         })
     }
@@ -1685,6 +1790,48 @@ impl Server {
                             ));
                         }
                         tools.push(governed_cost_bounded_tool_spec());
+                    }
+                    if let (Some(catalog), Some(store)) =
+                        (&self.connection_catalog, &self.governed_memory)
+                    {
+                        if catalog.is_current(store, store.tenant())
+                            && self
+                                .front_door
+                                .deployment()
+                                .connection_policy_active(store.tenant())
+                        {
+                            for name in CONNECTION_TOOLS {
+                                if tools.iter().any(|tool| {
+                                    tool.get("name").and_then(Value::as_str) == Some(name)
+                                }) {
+                                    return Err((
+                                        -32000,
+                                        "connection capability collides with catalogue".into(),
+                                    ));
+                                }
+                                tools.push(connection_tool_spec(name));
+                            }
+                            for name in ADVANCED_TOOLS {
+                                let kind = advanced_kind(name).expect("fixed advanced tool");
+                                if !catalog.has_advanced(kind)
+                                    || !self.front_door.deployment().qpage_variant_active(
+                                        store.tenant(),
+                                        advanced_variant(kind),
+                                    )
+                                {
+                                    continue;
+                                }
+                                if tools.iter().any(|tool| {
+                                    tool.get("name").and_then(Value::as_str) == Some(name)
+                                }) {
+                                    return Err((
+                                        -32000,
+                                        "advanced QPage capability collides with catalogue".into(),
+                                    ));
+                                }
+                                tools.push(advanced_tool_spec(name));
+                            }
+                        }
                     }
                     Ok(json!({ "tools": tools }))
                 })
@@ -2252,6 +2399,14 @@ impl Server {
                 "CCOS Enterprise cost bounded route is not enabled",
             ));
         }
+        if connection_mode(&request.tool).is_some() || advanced_kind(&request.tool).is_some() {
+            if self.connection_catalog.is_none() || self.governed_memory.is_none() {
+                return Ok(tool_error(
+                    "CCOS Enterprise connection preview is not enabled",
+                ));
+            }
+            return self.call_governed_context(&identity, &request, &meta, &arguments);
+        }
         if [
             ccos_enterprise_mcp::GOVERNED_CONTEXT_TOOL,
             ccos_enterprise_mcp::GOVERNED_DOCUMENT_RECALL_TOOL,
@@ -2800,6 +2955,7 @@ mod tests {
             evidence_roots: None,
             document_ranker: ccos_enterprise_mcp::DocumentRanker::lexical(),
             bootstrap_cost_bounded: false,
+            connection_catalog: None,
         }
     }
 

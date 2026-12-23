@@ -4,8 +4,8 @@
 //! per tenant" (`README.md` "Product boundary"; `docs/ENTERPRISE_COGNITIVE_GOVERNANCE.md`
 //! "which Q-Page variants a tenant may activate"). Ten variants is a small
 //! enough space to leave nothing to sampling, so this suite is *exhaustive*
-//! rather than representative: every one of the 2^10 = 1024 activation subsets
-//! is built, probed on all ten variants, serialized, round-tripped, and driven
+//! rather than representative: every one of the 2^13 = 8192 activation subsets
+//! is built, probed on all thirteen variants, serialized, round-tripped, and driven
 //! through the composed admission path — which now lives in the shipped
 //! `ccos-enterprise-runtime` crate rather than in a test harness, so everything
 //! below guards code a customer actually runs.
@@ -72,7 +72,7 @@
 //! ## What is still open
 //!
 //! - F1 (missing-behaviour) — activation carries **no semantics**: a
-//!   deployment with all ten variants active is byte-for-byte indistinguishable
+//!   deployment with all thirteen variants active is byte-for-byte indistinguishable
 //!   from one with none, for every call that does not name a variant.
 //! - F2 (missing-behaviour) — the audit journal never records **which** variant
 //!   a forwarded call used; two calls, one on `ExperimentalBridge` and one on
@@ -128,7 +128,7 @@ const FOREIGN_ORG: &str = "initech";
 
 // ── The variant space ────────────────────────────────────────────────────
 
-/// The ten variants in declaration order (which is also `Ord` order, which is
+/// The thirteen variants in declaration order (which is also `Ord` order, which is
 /// also `BTreeSet` iteration order, which is also serialization order).
 ///
 /// FINDING F8 (missing-behaviour): `ccos-enterprise-qpages` exports no
@@ -138,7 +138,7 @@ const FOREIGN_ORG: &str = "initech";
 /// check written against a hand-maintained list. `exhaustiveness_is_compiler_enforced`
 /// below buys that guarantee back with a total `match`; the *crate* should be
 /// providing it.
-const ALL: [AdvancedQPageVariant; 10] = [
+const ALL: [AdvancedQPageVariant; 13] = [
     AdvancedQPageVariant::Hierarchical,
     AdvancedQPageVariant::CausalChain,
     AdvancedQPageVariant::Probabilistic,
@@ -149,10 +149,13 @@ const ALL: [AdvancedQPageVariant; 10] = [
     AdvancedQPageVariant::CostBounded,
     AdvancedQPageVariant::ComplianceTagged,
     AdvancedQPageVariant::ExperimentalBridge,
+    AdvancedQPageVariant::Episodic,
+    AdvancedQPageVariant::Procedural,
+    AdvancedQPageVariant::Analogical,
 ];
 
-/// Every subset of ten variants.
-const SUBSETS: u32 = 1 << 10;
+/// Every subset of thirteen variants.
+const SUBSETS: u32 = 1 << ALL.len();
 
 /// A total `match`: adding an eleventh variant to the enum stops this file
 /// compiling, which is the only way a hand-maintained `ALL` can be trusted.
@@ -168,6 +171,9 @@ fn index_of(v: AdvancedQPageVariant) -> usize {
         AdvancedQPageVariant::CostBounded => 7,
         AdvancedQPageVariant::ComplianceTagged => 8,
         AdvancedQPageVariant::ExperimentalBridge => 9,
+        AdvancedQPageVariant::Episodic => 10,
+        AdvancedQPageVariant::Procedural => 11,
+        AdvancedQPageVariant::Analogical => 12,
     }
 }
 
@@ -324,10 +330,10 @@ fn recall(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// 1. The 1024 subsets
+// 1. The 8192 subsets
 // ─────────────────────────────────────────────────────────────────────────
 
-/// `ALL` really is all ten, each exactly once, in `Ord` order. Guarded by a
+/// `ALL` really is all thirteen, each exactly once, in `Ord` order. Guarded by a
 /// total `match` so this cannot silently rot (FINDING F8).
 #[test]
 fn exhaustiveness_is_compiler_enforced() {
@@ -342,14 +348,14 @@ fn exhaustiveness_is_compiler_enforced() {
     let mut distinct: Vec<AdvancedQPageVariant> = ALL.to_vec();
     distinct.sort();
     distinct.dedup();
-    assert_eq!(distinct.len(), 10, "exactly ten distinct variants");
+    assert_eq!(distinct.len(), ALL.len(), "all distinct variants");
 }
 
-/// Every one of the 1024 subsets, probed on all ten variants: `is_active`
+/// Every one of the 8192 subsets, probed on all thirteen variants: `is_active`
 /// matches the subset exactly, and `active_count` is the popcount. No
 /// sampling, no shortcuts. Pure set semantics — no `Deployment` involved.
 #[test]
-fn all_1024_subsets_report_membership_exactly() {
+fn all_8192_subsets_report_membership_exactly() {
     for mask in 0..SUBSETS {
         let r = registry_for(mask);
         for (i, v) in ALL.iter().enumerate() {
@@ -408,7 +414,7 @@ fn insertion_order_is_not_observable_in_any_subset() {
 /// and deactivating an inactive one is a no-op — including on the empty and
 /// the full registry, and including a double deactivation. (This one holds.)
 #[test]
-fn activation_and_deactivation_are_idempotent_across_all_1024_subsets() {
+fn activation_and_deactivation_are_idempotent_across_all_8192_subsets() {
     for mask in 0..SUBSETS {
         let mut r = registry_for(mask);
         let before = json(&r);
@@ -437,7 +443,7 @@ fn activation_and_deactivation_are_idempotent_across_all_1024_subsets() {
     }
 }
 
-/// 100_000 activate/deactivate cycles across all ten variants leave the
+/// 100_000 activate/deactivate cycles across all thirteen variants leave the
 /// registry byte-identical to where it started, with no drift in `active_count`
 /// at any point. Runs in well under a second — the registry is a ten-element
 /// set, so there is nothing here to degrade. (This one holds.)
@@ -729,7 +735,7 @@ fn ten_thousand_tenants_keep_disjoint_activation_sets() {
             );
         }
         let expected = if saturated {
-            u64::from(mask.count_ones()) + 10
+            u64::from(mask.count_ones()) + ALL.len() as u64
         } else {
             2 * u64::from(mask.count_ones())
         };
@@ -769,19 +775,19 @@ fn cloning_a_registry_never_aliases_it() {
         assert_eq!(copy.active_count(), 0);
         assert_eq!(
             original.active_count(),
-            10,
+            ALL.len(),
             "mutating the clone moved the original"
         );
     }
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// 5. The composed path: all ten variants, both directions
+// 5. The composed path: all thirteen variants, both directions
 // ─────────────────────────────────────────────────────────────────────────
 
-/// The requirement, stated literally: for each of the ten variants, a tenant
+/// The requirement, stated literally: for each of the thirteen variants, a tenant
 /// that activated *exactly* that one forwards a call naming it and refuses a
-/// call naming any of the other nine with `VariantNotActivated` — 10 x 10, both
+/// call naming any of the other twelve with `VariantNotActivated` — 13 x 13, both
 /// directions. Refusals cost nothing; the one forward costs exactly its tokens.
 /// (This one holds.)
 #[test]
@@ -812,17 +818,17 @@ fn each_variant_is_refused_unless_that_exact_variant_is_activated() {
         assert_eq!(
             d.spent("acme"),
             Some(7),
-            "exactly one call forwarded; the nine refusals must be free"
+            "exactly one call forwarded; the twelve refusals must be free"
         );
     }
 }
 
-/// The exhaustive version of the same thing: all 1024 activation subsets, each
-/// probed with all ten variants on the composed path. 10_240 admissions, and
+/// The exhaustive version of the same thing: all 8192 activation subsets, each
+/// probed with all thirteen variants on the composed path. 106_496 admissions, and
 /// the tenant's spend must equal the popcount of its subset — refusals are
 /// free, forwards are billed once. (This one holds.)
 #[test]
-fn all_1024_subsets_gate_the_composed_path_exactly() {
+fn all_8192_subsets_gate_the_composed_path_exactly() {
     for mask in 0..SUBSETS {
         let mut d = deployment_activating(mask);
         for (i, v) in ALL.iter().enumerate() {
@@ -845,7 +851,7 @@ fn all_1024_subsets_gate_the_composed_path_exactly() {
             Some(u64::from(mask.count_ones())),
             "mask {mask:#012b}: spend must equal the number of forwarded calls"
         );
-        assert_eq!(d.audit().count(), 10, "every decision is journaled");
+        assert_eq!(d.audit().count(), ALL.len(), "every decision is journaled");
         // The journal reconciles the meter, decision by decision: only the
         // forwarded calls carry a cost, and they sum to the tenant's spend.
         let billed: u64 = d.audit().map(|r| r.cost).sum();
@@ -899,7 +905,7 @@ fn omitting_the_variant_bypasses_the_gate_entirely() {
 }
 
 /// FINDING F1 (missing-behaviour), still open: activation has no semantics.
-/// Two deployments — one with all ten variants active, one with none — produce
+/// Two deployments — one with all thirteen variants active, one with none — produce
 /// *identical* outcomes, identical spend and identical metrics for a script of
 /// calls that does not name a variant. `CostBounded` does not bound cost,
 /// `TemporalWindowed` opens no window, `AuthorityWeighted` weighs nothing.
@@ -941,7 +947,7 @@ fn ten_active_variants_are_indistinguishable_from_none() {
 
     assert_eq!(
         none_out, all_out,
-        "activating all ten advanced variants changed no outcome"
+        "activating all thirteen advanced variants changed no outcome"
     );
     assert_eq!(none_spent, all_spent, "activation changed no cost");
     assert_eq!(none_metrics, all_metrics, "activation changed no metric");
@@ -1427,7 +1433,7 @@ fn no_activation_can_widen_the_boundary_the_allowlist_or_the_budget() {
 /// verbatim and asserted to be refused.
 #[test]
 fn no_credential_reaches_a_variant_it_does_not_own() {
-    let mut d = deployment_activating(SUBSETS - 1); // acme has all ten active
+    let mut d = deployment_activating(SUBSETS - 1); // acme has all thirteen active
     d.assign(FOREIGN_ORG, "mallory", "writer");
 
     // 1. bob authenticates honestly and then claims to be alice, who can write
@@ -1609,7 +1615,7 @@ fn multi_tenant_federated_federates_nothing_and_leaks_nothing() {
 /// `activate_variant_governed`, revocation through
 /// `deactivate_variant_governed`. Each transition must affect the very next
 /// admission; a revoked call is refused for free and therefore cannot increase
-/// tenant spend. Exercised for all ten variants.
+/// tenant spend. Exercised for all thirteen variants.
 #[test]
 fn activation_and_revocation_take_effect_on_the_very_next_call() {
     for (i, v) in ALL.iter().enumerate() {
@@ -1722,7 +1728,7 @@ fn re_adding_a_live_tenant_is_refused_and_keeps_its_activations_and_ledger() {
             1
         )
         .is_forwarded(),
-        "ten activations must not vanish on a re-provision"
+        "thirteen activations must not vanish on a re-provision"
     );
     assert_eq!(d.spent("acme"), Some(901), "the meter kept counting");
 
@@ -1871,8 +1877,8 @@ fn enumeration_goes_through_a_private_field_name_and_hostile_documents_no_longer
 /// ~0.1 s in release — and because "no drift under sustained churn" is worth
 /// asserting at a scale a human would not repeat by hand.
 ///
-/// Nothing in this file is `#[ignore]`d: the whole suite (24 tests, 1024
-/// subsets, 10_000 tenants, 200_000 admissions, 10.1M cycles) finishes well
+/// Nothing in this file is `#[ignore]`d: the whole suite (24 tests, 8192
+/// subsets, 10_000 tenants, 260_000 admissions, 10.1M cycles) finishes well
 /// inside a minute in debug.
 ///
 ///   cargo test -p ccos-enterprise-conformance --test stress_qpages_exhaustive
@@ -1895,4 +1901,142 @@ fn ten_million_cycles_leave_the_registry_identical() {
     }
     assert_eq!(json(&r), before);
     assert_eq!(r.active_count(), start_mask.count_ones() as usize);
+}
+
+#[test]
+fn memory_facets_native_planner_obeys_exact_tenant_and_live_policy() {
+    use ccos_enterprise_qpages::{
+        connections::{ProofPin, Scope},
+        memory_facets::*,
+    };
+    use std::collections::BTreeSet;
+
+    let tenant = TenantId::new("acme").unwrap();
+    let other = TenantId::new("other").unwrap();
+    let scope = Scope {
+        tenant: Deployment::connection_tenant_digest(&tenant),
+        checkpoint: [2; 32],
+        projection: [3; 32],
+        provider_image: [4; 32],
+        provider_generation: 1,
+        expert_count: 25_000,
+    };
+    let proof = ProofPin {
+        evidence: [5; 32],
+        family: [6; 32],
+    };
+    let edge = Edge {
+        from: 1,
+        predicate: 1,
+        to: 2,
+        negated: false,
+    };
+    let snapshot = Snapshot {
+        schema_version: 1,
+        scope,
+        pages: vec![Page {
+            reference: PageRef {
+                id: 1,
+                revision: 1,
+                proof,
+                body_sha256: [7; 32],
+                body_bytes: 40,
+            },
+            recorded_at: 4,
+            valid_from: 0,
+            valid_until: None,
+            episode: Some(Episode {
+                episode: 1,
+                occurred_at: 3,
+                ordinal: 0,
+                outcome: ccos_enterprise_qpages::memory_facets::Outcome::Success,
+            }),
+            procedure: Some(ProcedureStep {
+                procedure: 1,
+                version: 1,
+                ordinal: 0,
+                total_steps: 1,
+                requires: [1].into_iter().collect(),
+                yields: [2].into_iter().collect(),
+                clears: BTreeSet::new(),
+            }),
+            analogy: Some(Analogy {
+                domain: 2,
+                edges: [edge].into_iter().collect(),
+            }),
+        }],
+    };
+    let mut d = deployment_activating(0);
+    assert!(matches!(
+        d.open_memory_facets(&tenant, scope, snapshot.clone()),
+        Err(Error::NotAdmitted)
+    ));
+    assert!(matches!(
+        d.open_memory_facets(&other, scope, snapshot.clone()),
+        Err(Error::ScopeMismatch)
+    ));
+    for v in [
+        AdvancedQPageVariant::Episodic,
+        AdvancedQPageVariant::Procedural,
+        AdvancedQPageVariant::Analogical,
+    ] {
+        governed_activate(&mut d, "acme", v, 100);
+        assert!(recall(&mut d, "alice", &format!("e8-{v:?}"), Some(v), 1).is_forwarded());
+    }
+    let catalog = d.open_memory_facets(&tenant, scope, snapshot).unwrap();
+    let proof_set = [proof].into_iter().collect();
+    let authority = Authority {
+        scope,
+        proofs: &proof_set,
+        now: 100,
+    };
+    let queries = [
+        Query::Episode {
+            episode: 1,
+            start: 0,
+            end: 10,
+        },
+        Query::Procedure {
+            procedure: 1,
+            version: 1,
+            initial: [1].into_iter().collect(),
+            goal: [2].into_iter().collect(),
+        },
+        Query::Analogy {
+            domain: 1,
+            edges: [edge].into_iter().collect(),
+            min_shared: 1,
+        },
+    ];
+    let request = || RecallRequest {
+        known_at: 5,
+        valid_at: 5,
+        limits: Limits {
+            candidates: 3,
+            pages: 1,
+            body_bytes: 40,
+        },
+        queries: &queries,
+    };
+    let result = d
+        .plan_memory_facets(&tenant, &catalog, &authority, request())
+        .unwrap();
+    assert_eq!(result.tracks.len(), 3);
+    assert!(result
+        .tracks
+        .iter()
+        .all(|track| track.len() == 1 && track[0].page.id == 1));
+    assert_eq!(result.unique.len(), 1);
+    assert_eq!(result.body_bytes, 40);
+    assert_eq!(
+        d.plan_memory_facets(&other, &catalog, &authority, request()),
+        Err(Error::ScopeMismatch)
+    );
+    d.tenant_mut("acme")
+        .unwrap()
+        .revoke_variant(AdvancedQPageVariant::Analogical);
+    assert_eq!(
+        d.plan_memory_facets(&tenant, &catalog, &authority, request()),
+        Err(Error::NotAdmitted)
+    );
 }

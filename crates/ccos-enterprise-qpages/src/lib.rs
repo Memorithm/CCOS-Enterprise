@@ -1,6 +1,6 @@
 //! # CCOS Enterprise — Advanced Q-Pages
 //!
-//! The ten planned advanced Q-Page variants live here, activated **through
+//! The advanced Q-Page variants live here, activated **through
 //! policy** (charter §12) — never imposed on Core, which keeps only the
 //! standard, stable primitives. Foundation slice: the variant registry with
 //! per-tenant activation.
@@ -15,12 +15,13 @@ pub mod dormancy_policy;
 pub mod evidence;
 pub mod federated;
 pub mod hierarchy;
+pub mod memory_facets;
 pub mod policy;
 pub mod probabilistic;
 pub mod served_evidence;
 pub mod temporal;
 
-/// The ten advanced Q-Page variants planned for the product line.
+/// Advanced Q-Page variants. The original ten retain their ordering.
 /// Standard primitives are in `ccos-core`; anything here is additive and
 /// policy-gated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -35,6 +36,9 @@ pub enum AdvancedQPageVariant {
     CostBounded,
     ComplianceTagged,
     ExperimentalBridge,
+    Episodic,
+    Procedural,
+    Analogical,
 }
 
 /// Per-tenant activation registry. A variant that is not registered is

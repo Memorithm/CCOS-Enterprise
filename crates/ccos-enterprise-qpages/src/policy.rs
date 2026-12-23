@@ -139,6 +139,9 @@ mod tests {
             AdvancedQPageVariant::CostBounded,
             AdvancedQPageVariant::ComplianceTagged,
             AdvancedQPageVariant::ExperimentalBridge,
+            AdvancedQPageVariant::Episodic,
+            AdvancedQPageVariant::Procedural,
+            AdvancedQPageVariant::Analogical,
         ] {
             assert_eq!(
                 policy.evaluate(variant),

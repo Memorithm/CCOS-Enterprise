@@ -2076,6 +2076,56 @@ impl Deployment {
         index.query(&state.qpages, &state.variant_policy, authority, query)
     }
 
+    /// Open E8 facet metadata for the exact tenant and provider/checkpoint identity.
+    /// The caller is the admitted host, not a model or untrusted tool client.
+    /// Source and body identities must be validated by that host.
+    pub fn open_memory_facets(
+        &self,
+        tenant: &TenantId,
+        scope: ccos_enterprise_qpages::connections::Scope,
+        snapshot: ccos_enterprise_qpages::memory_facets::Snapshot,
+    ) -> Result<
+        ccos_enterprise_qpages::memory_facets::Catalog,
+        ccos_enterprise_qpages::memory_facets::Error,
+    > {
+        use ccos_enterprise_qpages::memory_facets::{Catalog, Error};
+        if scope.tenant != Self::connection_tenant_digest(tenant) {
+            return Err(Error::ScopeMismatch);
+        }
+        if ![
+            AdvancedQPageVariant::Episodic,
+            AdvancedQPageVariant::Procedural,
+            AdvancedQPageVariant::Analogical,
+        ]
+        .into_iter()
+        .any(|variant| self.qpage_variant_active(tenant, variant))
+        {
+            return Err(Error::NotAdmitted);
+        }
+        Catalog::open(snapshot, scope)
+    }
+
+    /// Native E8 recall under live policy; no authorization, model mutation,
+    /// body access or tool dispatch occurs here. The host must first admit
+    /// the request and verify the scoped current proof set independently.
+    pub fn plan_memory_facets(
+        &self,
+        tenant: &TenantId,
+        catalog: &ccos_enterprise_qpages::memory_facets::Catalog,
+        authority: &ccos_enterprise_qpages::memory_facets::Authority<'_>,
+        request: ccos_enterprise_qpages::memory_facets::RecallRequest<'_>,
+    ) -> Result<
+        ccos_enterprise_qpages::memory_facets::Recall,
+        ccos_enterprise_qpages::memory_facets::Error,
+    > {
+        use ccos_enterprise_qpages::memory_facets::Error;
+        if authority.scope.tenant != Self::connection_tenant_digest(tenant) {
+            return Err(Error::ScopeMismatch);
+        }
+        let state = self.tenants.get(tenant).ok_or(Error::NotAdmitted)?;
+        catalog.recall(authority, &state.qpages, &state.variant_policy, request)
+    }
+
     /// The tenant's active model: the single model the deployment governs
     /// calls against. `None` when no model has been selected.
     pub fn tenant_active_model(&self, tenant: &TenantId) -> Option<String> {

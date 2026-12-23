@@ -3,6 +3,8 @@
 //! governed operator path.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ccos_enterprise_rbac::{Permission, Role, RoleBook};
 use ccos_enterprise_runtime::{Deployment, TenantState};
@@ -15,6 +17,36 @@ use ccos_enterprise_skills_audit::{
 };
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+/// A test owns its directory only after exclusive creation. Clock readings
+/// are not unique across threads (or process restarts).
+struct FixtureRoot(PathBuf);
+
+impl FixtureRoot {
+    fn new(nonce: u128) -> Self {
+        for _ in 0..128 {
+            let seq = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ccos-conformance-audit-source-{}-{nonce}-{seq}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create isolated audit fixture: {error}"),
+            }
+        }
+        panic!("audit fixture directory allocation exhausted");
+    }
+}
+
+impl Drop for FixtureRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn bound_sources<'a>(
     tenant: &str,
     skills: &'a SkillRegistry,
@@ -24,12 +56,8 @@ fn bound_sources<'a>(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir()
-        .join(format!(
-            "ccos-conformance-audit-source-{}-{nonce}",
-            std::process::id()
-        ))
-        .join(tenant);
+    let fixture = FixtureRoot::new(nonce);
+    let root = fixture.0.join(tenant);
     let skill_store = SkillStore::open(&root).unwrap();
     skill_store.save(skills.snapshot()).unwrap();
     let trial_store = SkillTrialStore::open(&root).unwrap();
@@ -37,8 +65,42 @@ fn bound_sources<'a>(
     let sources = AuditSources::from_stores(&skill_store, &trial_store, skills, trials).unwrap();
     drop(trial_store);
     drop(skill_store);
-    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    drop(fixture);
     sources
+}
+
+#[test]
+fn parallel_audit_fixtures_with_identical_clock_are_isolated() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+
+    const WORKERS: usize = 32;
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let handles: Vec<_> = (0..WORKERS)
+        .map(|index| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let fixture = FixtureRoot::new(17);
+                let store_dir = fixture.0.join("acme");
+                std::fs::create_dir(&store_dir).unwrap();
+                std::fs::write(store_dir.join("owner"), index.to_string()).unwrap();
+                (index, fixture)
+            })
+        })
+        .collect();
+    let roots: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let distinct: BTreeSet<_> = roots.iter().map(|(_, root)| root.0.clone()).collect();
+    assert_eq!(distinct.len(), WORKERS);
+    for (index, root) in roots {
+        assert_eq!(
+            std::fs::read_to_string(root.0.join("acme/owner")).unwrap(),
+            index.to_string()
+        );
+        let path = root.0.clone();
+        drop(root);
+        assert!(!path.exists());
+    }
 }
 
 fn episode(session: &str, turn: u64, evidence: char) -> EpisodeObservation {

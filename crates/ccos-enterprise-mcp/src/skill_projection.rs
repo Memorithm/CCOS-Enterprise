@@ -104,6 +104,11 @@ impl ProjectionState {
 
     pub fn clear(&mut self, request_id: &str, source_sha256: &str) -> Result<(), String> {
         self.require_match(request_id, source_sha256)?;
+        self.abandon()
+    }
+
+    /// Remove the receipt without projecting its source.
+    pub fn abandon(&mut self) -> Result<(), String> {
         std::fs::remove_file(&self.path)
             .map_err(|error| format!("cannot remove skill projection receipt: {error}"))?;
         File::open(&self.root)

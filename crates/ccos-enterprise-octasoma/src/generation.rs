@@ -51,6 +51,8 @@ mod purge;
 pub use purge::{PreparedPurge, PurgeReceipt};
 #[path = "encrypted_artifacts.rs"]
 mod encrypted_artifacts;
+#[path = "interrupted_write.rs"]
+mod interrupted_write;
 pub use encrypted_artifacts::EncryptionRotationReceipt;
 use encrypted_artifacts::{
     encode_artifact, new_artifact, new_or_exact_artifact, read_artifact, resume_rotation,

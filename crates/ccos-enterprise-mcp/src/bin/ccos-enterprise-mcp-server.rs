@@ -29,6 +29,8 @@ mod served_governed_stdio;
 mod served_governed_write;
 #[path = "../served_provenance.rs"]
 mod served_provenance;
+#[path = "../served_recovery.rs"]
+mod served_recovery;
 #[path = "../skill_projection.rs"]
 mod skill_projection;
 
@@ -43,8 +45,8 @@ use ccos_enterprise_auth::{AuthStrength, Authenticator, TokenAuthenticator};
 use ccos_enterprise_gateway::GatewayRequest;
 use ccos_enterprise_mcp::{
     active_skill_tool_result_with_observational, govern_catalogue, govern_skill_audit,
-    govern_skill_catalogue, permission_for, skill_audit_result, skill_tool_spec, to_enterprise,
-    Backend, GovernedMcp, McpOutcome, SKILL_AUDIT_TOOL, SKILL_READ_TOOL,
+    govern_skill_catalogue, permission_for, skill_audit_result, skill_tool_spec, to_core,
+    to_enterprise, Backend, GovernedMcp, McpOutcome, SKILL_AUDIT_TOOL, SKILL_READ_TOOL,
 };
 use ccos_enterprise_runtime::{
     is_canonical_identifier, AuditRecord, Call, Deployment, DeploymentSnapshot, GovernanceRecord,
@@ -188,6 +190,20 @@ struct Config {
     connection_catalog: Option<ConnectionStartup>,
     segmented_provider: bool,
     shard_manifest: Option<(PathBuf, [u8; 32])>,
+    /// Decide and close interrupted requests at startup instead of refusing.
+    crash_recovery: bool,
+    /// Serve Core's own memory tools, whose session file is not encrypted.
+    core_tools: bool,
+}
+
+/// An optional `0`/`1` setting.
+fn switch(name: &str, default: bool) -> Result<bool, String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Ok(value) if value == "0" => Ok(false),
+        Ok(value) if value == "1" => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    }
 }
 
 impl Config {
@@ -330,6 +346,8 @@ impl Config {
             connection_catalog,
             segmented_provider,
             shard_manifest,
+            crash_recovery: switch("CCOS_ENTERPRISE_CRASH_RECOVERY", false)?,
+            core_tools: switch("CCOS_ENTERPRISE_CORE_TOOLS", true)?,
         })
     }
 }
@@ -852,6 +870,9 @@ struct EffectRecord {
     skill_source_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sha256: Option<String>,
+    /// Provider generation selected before a governed mutation started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    governed_base_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     governed_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -891,6 +912,7 @@ impl EffectRecord {
                 None
             },
             output_sha256: None,
+            governed_base_generation: None,
             governed_generation: None,
             governed_asset_id: None,
             governed_image_sha256: None,
@@ -1234,6 +1256,24 @@ impl JournaledBackend {
             .map_err(|error| error.to_string())
     }
 
+    /// Finish as failed every started call that has no outcome.
+    fn close_undispatched(&mut self, tenant: &str, reason: &str) -> Result<Vec<String>, String> {
+        let open: Vec<String> = self
+            .execution
+            .recover_tools(tenant)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|call| call.disposition == execution::ToolRecoveryDisposition::OutcomeUnknown)
+            .map(|call| call.call_id)
+            .collect();
+        for call_id in &open {
+            self.execution
+                .reconcile_finished(tenant, call_id, false, &failed_output_sha256(reason))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(open)
+    }
+
     #[cfg(test)]
     fn recover_tools(&mut self, tenant: &str) -> Result<Vec<execution::ToolRecovery>, String> {
         self.execution
@@ -1358,7 +1398,9 @@ impl Server {
     fn provision(config: &Config, org: &str, actor: &str) -> Result<Deployment, String> {
         let mut deployment = Deployment::new();
         deployment.add_role(ROLE_NAME, &["memory.read", "memory.write"]);
-        govern_catalogue(&mut deployment);
+        if config.core_tools {
+            govern_catalogue(&mut deployment);
+        }
         govern_skill_catalogue(&mut deployment);
         if config.governed_memory_root.is_some() {
             ccos_enterprise_mcp::govern_governed_context(&mut deployment);
@@ -1545,8 +1587,15 @@ impl Server {
         fs::create_dir_all(&config.state_dir)
             .map_err(|error| format!("cannot create Enterprise state directory: {error}"))?;
         let governance_root = config.state_dir.join(GOVERNANCE_DIR);
-        let mut store = Store::open(&governance_root)
-            .map_err(|error| format!("cannot open Enterprise governance store: {error}"))?;
+        let mut store = if config.crash_recovery {
+            let (store, tail) = Store::open_recovering(&governance_root)
+                .map_err(|error| format!("cannot open Enterprise governance store: {error}"))?;
+            served_recovery::repair_stores(&config, tail)?;
+            store
+        } else {
+            Store::open(&governance_root)
+                .map_err(|error| format!("cannot open Enterprise governance store: {error}"))?
+        };
         let durable_revocations = store
             .load_revocations(current_time)
             .map_err(|error| format!("cannot load Enterprise revocations: {error}"))?;
@@ -1637,6 +1686,10 @@ impl Server {
                     "durable effect marker does not match configured principal/tenant".into(),
                 );
             }
+            if effect.state == EffectState::Started && config.crash_recovery {
+                effect = served_recovery::resolve_started(&config, effect)?;
+                write_effect(&marker_path, &effect)?;
+            }
             match effect.state {
                 EffectState::Started => {
                     return Err(format!(
@@ -1674,6 +1727,10 @@ impl Server {
             }
         }
 
+        if config.crash_recovery {
+            served_recovery::close_undispatched(&config, front_door.backend_mut())?;
+            served_recovery::abandon_projection(&config, &mut skill_projection)?;
+        }
         front_door
             .backend_mut()
             .ensure_no_unknown_outcomes(&config.tenant)?;
@@ -1894,90 +1951,93 @@ impl Server {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                enterprise_specs(self.governed_memory.is_some()).and_then(|mut tools| {
-                    if self.governed_memory.is_some()
-                        && self.config.bootstrap_cost_bounded
-                        && self
-                            .front_door
-                            .deployment()
-                            .tenant_variants(&self.config.tenant)
-                            .is_some_and(|variants| variants.iter().any(|v| v == "CostBounded"))
-                    {
-                        if tools.iter().any(|tool| {
-                            tool.get("name").and_then(Value::as_str)
-                                == Some(GOVERNED_COST_BOUNDED_RECALL_TOOL)
-                        }) {
-                            return Err((
-                                -32000,
-                                "cost bounded capability collides with catalogue".into(),
-                            ));
-                        }
-                        tools.push(governed_cost_bounded_tool_spec());
-                    }
-                    if let (Some(catalog), Some(store)) =
-                        (&self.connection_catalog, &self.governed_memory)
-                    {
-                        if catalog.is_current(store, store.tenant())
+                enterprise_specs(self.config.core_tools, self.governed_memory.is_some()).and_then(
+                    |mut tools| {
+                        if self.governed_memory.is_some()
+                            && self.config.bootstrap_cost_bounded
                             && self
                                 .front_door
                                 .deployment()
-                                .connection_policy_active(store.tenant())
-                        {
-                            for name in CONNECTION_TOOLS {
-                                if tools.iter().any(|tool| {
-                                    tool.get("name").and_then(Value::as_str) == Some(name)
-                                }) {
-                                    return Err((
-                                        -32000,
-                                        "connection capability collides with catalogue".into(),
-                                    ));
-                                }
-                                tools.push(connection_tool_spec(name));
-                            }
-                            for name in ADVANCED_TOOLS {
-                                let kind = advanced_kind(name).expect("fixed advanced tool");
-                                if !catalog.has_advanced(kind)
-                                    || !self.front_door.deployment().qpage_variant_active(
-                                        store.tenant(),
-                                        advanced_variant(kind),
-                                    )
-                                {
-                                    continue;
-                                }
-                                if tools.iter().any(|tool| {
-                                    tool.get("name").and_then(Value::as_str) == Some(name)
-                                }) {
-                                    return Err((
-                                        -32000,
-                                        "advanced QPage capability collides with catalogue".into(),
-                                    ));
-                                }
-                                tools.push(advanced_tool_spec(name));
-                            }
-                        }
-                    }
-                    if let (Some(shards), Some(primary)) =
-                        (&self.sharded_recall, &self.governed_memory)
-                    {
-                        if shards.is_current(primary, primary.tenant())
-                            && self.front_door.deployment().qpage_variant_active(
-                                primary.tenant(),
-                                AdvancedQPageVariant::MultiTenantFederated,
-                            )
+                                .tenant_variants(&self.config.tenant)
+                                .is_some_and(|variants| variants.iter().any(|v| v == "CostBounded"))
                         {
                             if tools.iter().any(|tool| {
-                                tool.get("name").and_then(Value::as_str) == Some(SHARDED_TOOL)
+                                tool.get("name").and_then(Value::as_str)
+                                    == Some(GOVERNED_COST_BOUNDED_RECALL_TOOL)
                             }) {
                                 return Err((
                                     -32000,
-                                    "shard capability collides with catalogue".into(),
+                                    "cost bounded capability collides with catalogue".into(),
                                 ));
                             }
-                            tools.push(sharded_tool_spec());
+                            tools.push(governed_cost_bounded_tool_spec());
                         }
-                    }
-                    Ok(json!({ "tools": tools }))
-                })
+                        if let (Some(catalog), Some(store)) =
+                            (&self.connection_catalog, &self.governed_memory)
+                        {
+                            if catalog.is_current(store, store.tenant())
+                                && self
+                                    .front_door
+                                    .deployment()
+                                    .connection_policy_active(store.tenant())
+                            {
+                                for name in CONNECTION_TOOLS {
+                                    if tools.iter().any(|tool| {
+                                        tool.get("name").and_then(Value::as_str) == Some(name)
+                                    }) {
+                                        return Err((
+                                            -32000,
+                                            "connection capability collides with catalogue".into(),
+                                        ));
+                                    }
+                                    tools.push(connection_tool_spec(name));
+                                }
+                                for name in ADVANCED_TOOLS {
+                                    let kind = advanced_kind(name).expect("fixed advanced tool");
+                                    if !catalog.has_advanced(kind)
+                                        || !self.front_door.deployment().qpage_variant_active(
+                                            store.tenant(),
+                                            advanced_variant(kind),
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    if tools.iter().any(|tool| {
+                                        tool.get("name").and_then(Value::as_str) == Some(name)
+                                    }) {
+                                        return Err((
+                                            -32000,
+                                            "advanced QPage capability collides with catalogue"
+                                                .into(),
+                                        ));
+                                    }
+                                    tools.push(advanced_tool_spec(name));
+                                }
+                            }
+                        }
+                        if let (Some(shards), Some(primary)) =
+                            (&self.sharded_recall, &self.governed_memory)
+                        {
+                            if shards.is_current(primary, primary.tenant())
+                                && self.front_door.deployment().qpage_variant_active(
+                                    primary.tenant(),
+                                    AdvancedQPageVariant::MultiTenantFederated,
+                                )
+                            {
+                                if tools.iter().any(|tool| {
+                                    tool.get("name").and_then(Value::as_str) == Some(SHARDED_TOOL)
+                                }) {
+                                    return Err((
+                                        -32000,
+                                        "shard capability collides with catalogue".into(),
+                                    ));
+                                }
+                                tools.push(sharded_tool_spec());
+                            }
+                        }
+                        Ok(json!({ "tools": tools }))
+                    },
+                )
             }
             "tools/call" => self.call_tool(message.get("params").unwrap_or(&Value::Null)),
             OPERATOR_AUDIT_METHOD => {
@@ -2566,6 +2626,11 @@ impl Server {
         {
             return self.call_governed_context(&identity, &request, &meta, &arguments);
         }
+        if !self.config.core_tools
+            && (request.tool == SKILL_READ_TOOL || to_core(&request.tool).is_some())
+        {
+            return Ok(tool_error("CCOS Enterprise Core tools are not enabled"));
+        }
         if request.tool == SKILL_READ_TOOL {
             return self.call_skill_tool(&identity, &request, &meta, &arguments);
         }
@@ -2758,7 +2823,8 @@ fn tool_error(message: &str) -> Value {
     })
 }
 
-fn enterprise_specs(include_governed_context: bool) -> Result<Vec<Value>, (i64, String)> {
+/// Core's own tools under their governed names, and the skill reader fed by them.
+fn core_specs() -> Result<Vec<Value>, (i64, String)> {
     let mut session = AgentSession::new();
     let response = ccos_core::mcp::handle(
         &mut session,
@@ -2801,6 +2867,18 @@ fn enterprise_specs(include_governed_context: bool) -> Result<Vec<Value>, (i64, 
         ));
     }
     governed.push(skill_tool_spec());
+    Ok(governed)
+}
+
+fn enterprise_specs(
+    include_core: bool,
+    include_governed_context: bool,
+) -> Result<Vec<Value>, (i64, String)> {
+    let mut governed = if include_core {
+        core_specs()?
+    } else {
+        Vec::new()
+    };
     if include_governed_context {
         if governed.iter().any(|tool| {
             tool.get("name").and_then(Value::as_str)
@@ -3111,6 +3189,8 @@ mod tests {
             connection_catalog: None,
             segmented_provider: false,
             shard_manifest: None,
+            crash_recovery: false,
+            core_tools: true,
         }
     }
 
@@ -3359,7 +3439,7 @@ mod tests {
 
     #[test]
     fn catalogue_uses_governed_names_and_core_schemas() {
-        let tools = enterprise_specs(false).unwrap();
+        let tools = enterprise_specs(true, false).unwrap();
         assert!(tools.iter().any(|tool| tool["name"] == "memory.recall"));
         assert!(tools.iter().any(|tool| tool["name"] == "memory.ingest"));
         assert!(tools.iter().any(|tool| tool["name"] == SKILL_READ_TOOL));
@@ -3602,6 +3682,7 @@ mod tests {
                 execution_attempt_id: Some("skill-crash-attempt".into()),
                 skill_source_sha256: None,
                 output_sha256: Some("skill-output".into()),
+                governed_base_generation: None,
                 governed_generation: None,
                 governed_asset_id: None,
                 governed_image_sha256: None,
@@ -3676,7 +3757,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(forged["error"]["code"], -32001);
-        let tools = enterprise_specs(false).unwrap();
+        let tools = enterprise_specs(true, false).unwrap();
         assert!(!tools
             .iter()
             .any(|tool| tool["name"] == "ccos/execution/event"));
@@ -3882,6 +3963,7 @@ mod tests {
             execution_attempt_id: None,
             skill_source_sha256: None,
             output_sha256: Some("known-output".into()),
+            governed_base_generation: None,
             governed_generation: None,
             governed_asset_id: None,
             governed_image_sha256: None,
@@ -3969,6 +4051,7 @@ mod tests {
                 execution_attempt_id: Some("attempt-r".into()),
                 skill_source_sha256: None,
                 output_sha256: Some("known-output".into()),
+                governed_base_generation: None,
                 governed_generation: None,
                 governed_asset_id: None,
                 governed_image_sha256: None,
@@ -4025,10 +4108,108 @@ mod tests {
                 })
                 .unwrap();
         }
-        let error = Server::new(config)
+        let error = Server::new(config.clone())
             .err()
             .expect("unexplained unknown must fail closed");
         assert!(error.contains("unresolved outcome-unknown"), "{error}");
+
+        // Only an explicit recovery closes it, as a call that never ran.
+        let recovering = Config {
+            crash_recovery: true,
+            ..config.clone()
+        };
+        let mut recovered = Server::new(recovering).unwrap();
+        assert_eq!(recovered.front_door.deployment().spent("acme"), Some(0));
+        let calls = recovered
+            .front_door
+            .backend_mut()
+            .recover_tools("acme")
+            .unwrap();
+        assert!(matches!(
+            calls[0].disposition,
+            ToolRecoveryDisposition::Completed { success: false, .. }
+        ));
+        drop(recovered);
+        assert!(recovery_log(&root).contains(r#""call_id":"attempt-u","event""#));
+        drop(Server::new(config).unwrap());
+        cleanup(&root);
+    }
+
+    fn recovery_log(root: &Path) -> String {
+        fs::read_to_string(root.join(GOVERNANCE_DIR).join("recovery.jsonl")).unwrap()
+    }
+
+    #[test]
+    fn recovery_never_claims_an_interrupted_core_write_succeeded() {
+        let config = test_config("recover-core-write");
+        let root = config.state_dir.clone();
+        cleanup(&root);
+        drop(Server::new(config.clone()).unwrap());
+        let mut effect: EffectRecord = serde_json::from_value(json!({
+            "request_id": "interrupted-ingest", "tenant": "acme", "actor": "alice",
+            "tool": "memory.ingest", "model": "deepseek-harness", "cost_tokens": 1,
+            "state": "started"
+        }))
+        .unwrap();
+        for (tool, outcome) in [
+            ("memory.ingest", "unknown"),
+            ("memory.recall", "not_applied"),
+        ] {
+            effect.tool = tool.into();
+            effect.state = EffectState::Started;
+            write_effect(&effect_path(&root), &effect).unwrap();
+            assert!(Server::new(config.clone()).is_err(), "{tool}");
+            let recovered = Server::new(Config {
+                crash_recovery: true,
+                ..config.clone()
+            })
+            .unwrap();
+            assert_eq!(recovered.front_door.deployment().spent("acme"), Some(0));
+            drop(recovered);
+            let settled = read_effect(&effect_path(&root)).unwrap().unwrap();
+            assert_eq!(settled.state, EffectState::Settled);
+            let log = recovery_log(&root);
+            let last = log.lines().last().unwrap();
+            assert!(
+                last.contains(&format!(r#""outcome":"{outcome}""#)),
+                "{last}"
+            );
+            assert!(last.contains(tool), "{last}");
+        }
+        cleanup(&root);
+    }
+
+    #[test]
+    fn core_tools_can_be_withheld() {
+        let mut config = test_config("without-core-tools");
+        config.core_tools = false;
+        let root = config.state_dir.clone();
+        cleanup(&root);
+        let mut server = Server::new(config).unwrap();
+        let listed = server
+            .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .unwrap();
+        assert_eq!(listed["result"]["tools"], json!([]));
+        for (id, tool) in ["memory.ingest", "memory.recall", SKILL_READ_TOOL]
+            .iter()
+            .enumerate()
+        {
+            let refused = server
+                .handle(&call(
+                    id as u64 + 2,
+                    "alice",
+                    &format!("withheld-{id}"),
+                    tool,
+                    json!({"uri": "a.md", "source": "text", "query": "text"}),
+                ))
+                .unwrap();
+            assert_eq!(refused["result"]["isError"], true, "{tool}: {refused}");
+        }
+        assert!(!root
+            .join("tenants")
+            .join("acme")
+            .join("session.json")
+            .exists());
         cleanup(&root);
     }
 

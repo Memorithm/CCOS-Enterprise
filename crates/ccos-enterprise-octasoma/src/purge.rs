@@ -317,6 +317,11 @@ impl ProviderGenerationStore {
 }
 
 pub(super) fn canonical_generation_name(name: &str, governance: bool) -> bool {
+    generation_number(name, governance).is_some()
+}
+
+/// The generation named by an artifact file, if its name is canonical.
+pub(super) fn generation_number(name: &str, governance: bool) -> Option<u64> {
     let suffix = if governance {
         ".governance.json"
     } else {
@@ -324,9 +329,8 @@ pub(super) fn canonical_generation_name(name: &str, governance: bool) -> bool {
     };
     name.strip_prefix("generation-")
         .and_then(|s| s.strip_suffix(suffix))
-        .is_some_and(|n| {
-            n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u64>().is_ok()
-        })
+        .filter(|n| n.len() == 20 && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse().ok())
 }
 
 fn regular_file_exists(path: &Path) -> Result<bool, ProviderGenerationError> {

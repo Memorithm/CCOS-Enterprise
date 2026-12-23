@@ -2068,9 +2068,9 @@ impl MemoryGraph {
             .is_some()
     }
 
-    /// Every live deep-spilled `(id, husk)` — a full store scan. Lever 2 brick 6:
-    /// until a keyed adjacency index lands, cold-neighbour and GC sweeps enumerate
-    /// the whole deep tier this way.
+    /// Test-only reference enumeration for adjacency parity checks. Production
+    /// reconciliation uses the checked store scan and propagates errors.
+    #[cfg(test)]
     fn deep_entries(&self) -> Vec<(NodeId, DeepHusk)> {
         let Some(hs) = self.husk_store.as_ref() else {
             return Vec::new();

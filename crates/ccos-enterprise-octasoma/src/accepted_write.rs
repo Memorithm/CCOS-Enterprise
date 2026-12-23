@@ -35,6 +35,21 @@ pub struct PreparedEvidenceGeneration {
     asset_id: MemoryAssetId,
 }
 
+/// Maximum number of already admitted direct-evidence records staged in
+/// one atomic generation. This does not grant permission to ingest records.
+pub const MAX_EVIDENCE_BATCH: usize = 256;
+
+/// One bounded batch of admitted evidence, opaque until commit. No additional
+/// authority or input fields are exposed; the same validated image is published.
+#[derive(Debug)]
+pub struct PreparedEvidenceBatch {
+    advance: PreparedAdvance,
+    asset_ids: Vec<MemoryAssetId>,
+}
+
+/// One generation receipt per accepted asset, in input order.
+pub type EvidenceBatchReceipts = Vec<EvidenceGenerationReceipt>;
+
 /// Durable receipt returned only after the selector has advanced and the newly
 /// selected generation has been reopened from disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +63,7 @@ pub struct EvidenceGenerationReceipt {
 pub enum AcceptedEvidenceWriteError {
     DuplicateAsset(MemoryAssetId),
     EmptyPayload,
+    InvalidBatchSize,
     Memory(MemoryError),
     Lineage(MemoryGraphError),
     StalePreparation,
@@ -61,6 +77,9 @@ impl std::fmt::Display for AcceptedEvidenceWriteError {
                 write!(f, "governed evidence asset already exists: {}", id.as_str())
             }
             Self::EmptyPayload => f.write_str("governed evidence payload must not be empty"),
+            Self::InvalidBatchSize => {
+                f.write_str("governed evidence batch must contain 1..=256 records")
+            }
             Self::Memory(error) => write!(f, "governed evidence input: {error}"),
             Self::Lineage(error) => write!(f, "governed evidence lineage: {error}"),
             Self::StalePreparation => f.write_str(
@@ -111,47 +130,99 @@ impl ProviderGenerationStore {
         &self,
         write: AcceptedEvidenceWrite,
     ) -> Result<PreparedEvidenceGeneration, AcceptedEvidenceWriteError> {
-        if write.payload.is_empty() {
-            return Err(AcceptedEvidenceWriteError::EmptyPayload);
-        }
-        if self
-            .governance()
-            .graph
-            .descriptor(&write.asset_id)
-            .is_some()
-        {
-            return Err(AcceptedEvidenceWriteError::DuplicateAsset(write.asset_id));
-        }
-
-        let mut authority = self.governance().clone();
-        let descriptor = MemoryAssetDescriptor::new(
-            write.asset_id.clone(),
-            MemorySpace::Tenant,
-            MemoryStratum::Evidence,
-            MemoryLineage::root([write.evidence])?,
-        )?;
-        authority.graph.register(descriptor)?;
-        if authority
-            .trust
-            .insert(write.asset_id.clone(), MemoryTrustMetadata::unverified(1))
-            .is_some()
-        {
-            return Err(AcceptedEvidenceWriteError::DuplicateAsset(write.asset_id));
-        }
-
-        let mut records = self.recovered().source_records().to_vec();
-        records.push(RecoveryRecord {
-            asset_id: write.asset_id.clone(),
-            embedding: write.embedding,
-            payload: write.payload,
-            forgotten: false,
-        });
-
-        let advance = self.prepare_advance(&authority, self.config(), &records)?;
+        let batch = self.prepare_unverified_evidence_batch(vec![write])?;
+        let mut asset_ids = batch.asset_ids;
+        let asset_id = asset_ids
+            .pop()
+            .ok_or(AcceptedEvidenceWriteError::InvalidBatchSize)?;
         Ok(PreparedEvidenceGeneration {
-            advance,
-            asset_id: write.asset_id,
+            advance: batch.advance,
+            asset_id,
         })
+    }
+
+    /// The caller must independently admit every record under the existing
+    /// tenant, policy, budget and audit contract. This is a storage primitive,
+    /// not a new served tool or permission. No partial acceptance or write.
+    pub fn prepare_unverified_evidence_batch(
+        &self,
+        writes: Vec<AcceptedEvidenceWrite>,
+    ) -> Result<PreparedEvidenceBatch, AcceptedEvidenceWriteError> {
+        if writes.is_empty() || writes.len() > MAX_EVIDENCE_BATCH {
+            return Err(AcceptedEvidenceWriteError::InvalidBatchSize);
+        }
+        // Reject cheap structural errors before cloning the current population.
+        // The input is owned by the caller, but no new full copy is needed for
+        // duplicates, empty payload, or a duplicate within the batch.
+        let mut seen = std::collections::BTreeSet::new();
+        for write in &writes {
+            if write.payload.is_empty() {
+                return Err(AcceptedEvidenceWriteError::EmptyPayload);
+            }
+            if self
+                .governance()
+                .graph
+                .descriptor(&write.asset_id)
+                .is_some()
+                || !seen.insert(&write.asset_id)
+            {
+                return Err(AcceptedEvidenceWriteError::DuplicateAsset(
+                    write.asset_id.clone(),
+                ));
+            }
+        }
+        let mut authority = self.governance().clone();
+        let mut records = self.recovered().source_records().to_vec();
+        let mut asset_ids = Vec::with_capacity(writes.len());
+        for write in writes {
+            let descriptor = MemoryAssetDescriptor::new(
+                write.asset_id.clone(),
+                MemorySpace::Tenant,
+                MemoryStratum::Evidence,
+                MemoryLineage::root([write.evidence])?,
+            )?;
+            authority.graph.register(descriptor)?;
+            if authority
+                .trust
+                .insert(write.asset_id.clone(), MemoryTrustMetadata::unverified(1))
+                .is_some()
+            {
+                return Err(AcceptedEvidenceWriteError::DuplicateAsset(write.asset_id));
+            }
+            records.push(RecoveryRecord {
+                asset_id: write.asset_id.clone(),
+                embedding: write.embedding,
+                payload: write.payload,
+                forgotten: false,
+            });
+            asset_ids.push(write.asset_id);
+        }
+        let advance = self.prepare_advance(&authority, self.config(), &records)?;
+        Ok(PreparedEvidenceBatch { advance, asset_ids })
+    }
+
+    /// One selector advance and reopen for the entire accepted input batch.
+    /// An uncertain publication error remains an uncertain outcome. No replay.
+    pub fn commit_prepared_evidence_batch(
+        self,
+        prepared: PreparedEvidenceBatch,
+    ) -> Result<(Self, EvidenceBatchReceipts), AcceptedEvidenceWriteError> {
+        if !self.matches_prepared_advance(&prepared.advance) {
+            return Err(AcceptedEvidenceWriteError::StalePreparation);
+        }
+        let next = self.commit_advance(prepared.advance)?;
+        let generation = next.generation();
+        let image_digest = next.recovered().digest();
+        let receipts = prepared
+            .asset_ids
+            .into_iter()
+            .map(|asset_id| EvidenceGenerationReceipt {
+                generation,
+                asset_id,
+                image_digest,
+            })
+            .collect();
+        Ok((next, receipts))
     }
 
     /// Commit a previously prepared complete population as the next generation.
@@ -176,6 +247,52 @@ impl ProviderGenerationStore {
         Ok((next, receipt))
     }
 
+    /// Verify a bounded set of receipts from the current selected generation.
+    ///
+    /// The caller must know which assets were requested. This verifies every
+    /// distinct supplied receipt, not that it is the entire original batch.
+    /// Scan the authoritative population once rather than once per receipt.
+    pub fn matches_evidence_batch_receipts(&self, receipts: &[EvidenceGenerationReceipt]) -> bool {
+        if receipts.is_empty() || receipts.len() > MAX_EVIDENCE_BATCH {
+            return false;
+        }
+        let mut missing = std::collections::BTreeSet::new();
+        let digest = self.recovered().digest();
+        for receipt in receipts {
+            if receipt.generation != self.generation()
+                || receipt.image_digest != digest
+                || !self.is_current_unverified_evidence(&receipt.asset_id)
+                || !missing.insert(&receipt.asset_id)
+            {
+                return false;
+            }
+        }
+        for record in self.recovered().source_records() {
+            if !record.forgotten {
+                missing.remove(&record.asset_id);
+                if missing.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_current_unverified_evidence(&self, asset_id: &MemoryAssetId) -> bool {
+        self.governance()
+            .graph
+            .descriptor(asset_id)
+            .is_some_and(|descriptor| {
+                descriptor.space == MemorySpace::Tenant
+                    && descriptor.stratum == MemoryStratum::Evidence
+            })
+            && self
+                .governance()
+                .trust
+                .get(asset_id)
+                .is_some_and(|trust| trust.state() == MemoryValidationState::Unverified)
+    }
+
     /// Check a durable write receipt against the generation selected after a
     /// restart. The provider image digest binds the complete ordered population;
     /// the asset must also exist in both governance and the recovered source rows
@@ -183,19 +300,7 @@ impl ProviderGenerationStore {
     pub fn matches_evidence_receipt(&self, receipt: &EvidenceGenerationReceipt) -> bool {
         self.generation() == receipt.generation
             && self.recovered().digest() == receipt.image_digest
-            && self
-                .governance()
-                .graph
-                .descriptor(&receipt.asset_id)
-                .is_some_and(|descriptor| {
-                    descriptor.space == MemorySpace::Tenant
-                        && descriptor.stratum == MemoryStratum::Evidence
-                })
-            && self
-                .governance()
-                .trust
-                .get(&receipt.asset_id)
-                .is_some_and(|trust| trust.state() == MemoryValidationState::Unverified)
+            && self.is_current_unverified_evidence(&receipt.asset_id)
             && self
                 .recovered()
                 .source_records()

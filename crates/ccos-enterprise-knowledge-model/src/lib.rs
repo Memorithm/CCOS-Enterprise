@@ -213,9 +213,7 @@ impl CanonicalJson {
         let value = value.into();
         let parsed: serde_json::Value = serde_json::from_str(&value)
             .map_err(|error| LiteralError::InvalidJson(error.to_string()))?;
-        let mut output = String::new();
-        write_canonical_json(&parsed, &mut output)?;
-        Ok(Self(output))
+        Ok(Self(canonical_json_v1(&parsed)?))
     }
 
     pub fn as_str(&self) -> &str {
@@ -259,44 +257,53 @@ impl fmt::Display for LiteralError {
 
 impl std::error::Error for LiteralError {}
 
-fn write_canonical_json(
+/// Serialize an already parsed JSON value using the existing Knowledge V1 format.
+///
+/// Object keys use Rust string order recursively; array order, JSON string
+/// escaping and serde_json number display are preserved. This is not RFC 8785.
+/// Parsing policy (including duplicate raw object keys) belongs to the caller.
+pub fn canonical_json_v1(value: &serde_json::Value) -> Result<String, LiteralError> {
+    let mut output = Vec::new();
+    write_canonical_json_v1(value, &mut output)
+        .map_err(|error| LiteralError::InvalidJson(error.to_string()))?;
+    String::from_utf8(output).map_err(|error| LiteralError::InvalidJson(error.to_string()))
+}
+
+fn write_canonical_json_v1(
     value: &serde_json::Value,
-    output: &mut String,
-) -> Result<(), LiteralError> {
+    output: &mut Vec<u8>,
+) -> Result<(), serde_json::Error> {
+    use serde_json::Value;
     match value {
-        serde_json::Value::Null => output.push_str("null"),
-        serde_json::Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        serde_json::Value::Number(value) => output.push_str(&value.to_string()),
-        serde_json::Value::String(value) => output.push_str(
-            &serde_json::to_string(value)
-                .map_err(|error| LiteralError::InvalidJson(error.to_string()))?,
-        ),
-        serde_json::Value::Array(values) => {
-            output.push('[');
+        Value::Null => output.extend_from_slice(b"null"),
+        Value::Bool(value) => {
+            output.extend_from_slice(if *value { b"true" } else { b"false" });
+        }
+        Value::Number(value) => output.extend_from_slice(value.to_string().as_bytes()),
+        Value::String(value) => serde_json::to_writer(&mut *output, value)?,
+        Value::Array(values) => {
+            output.push(b'[');
             for (index, value) in values.iter().enumerate() {
                 if index != 0 {
-                    output.push(',');
+                    output.push(b',');
                 }
-                write_canonical_json(value, output)?;
+                write_canonical_json_v1(value, output)?;
             }
-            output.push(']');
+            output.push(b']');
         }
-        serde_json::Value::Object(values) => {
-            output.push('{');
-            let mut keys: Vec<_> = values.keys().collect();
-            keys.sort();
-            for (index, key) in keys.into_iter().enumerate() {
+        Value::Object(values) => {
+            output.push(b'{');
+            let mut entries: Vec<_> = values.iter().collect();
+            entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            for (index, (key, value)) in entries.into_iter().enumerate() {
                 if index != 0 {
-                    output.push(',');
+                    output.push(b',');
                 }
-                output.push_str(
-                    &serde_json::to_string(key)
-                        .map_err(|error| LiteralError::InvalidJson(error.to_string()))?,
-                );
-                output.push(':');
-                write_canonical_json(&values[key], output)?;
+                serde_json::to_writer(&mut *output, key)?;
+                output.push(b':');
+                write_canonical_json_v1(value, output)?;
             }
-            output.push('}');
+            output.push(b'}');
         }
     }
     Ok(())
@@ -434,6 +441,17 @@ mod tests {
                 .as_str(),
             "{\"a\":[2,1],\"z\":1}"
         );
+    }
+
+    #[test]
+    fn canonical_v1_frozen_wire_preserves_numbers_escaping_and_array_order() {
+        let input = r#"{"é":"\u0000\n","z":-0.0,"a":[18446744073709551615,{"z":false,"a":"é"},-9223372036854775808],"😀":[]}"#;
+        let expected = r#"{"a":[18446744073709551615,{"a":"é","z":false},-9223372036854775808],"z":-0.0,"é":"\u0000\n","😀":[]}"#;
+        let value: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(canonical_json_v1(&value).unwrap(), expected);
+        assert_eq!(CanonicalJson::new(input).unwrap().as_str(), expected);
+        let round_trip: serde_json::Value = serde_json::from_str(expected).unwrap();
+        assert_eq!(canonical_json_v1(&round_trip).unwrap(), expected);
     }
 
     #[test]

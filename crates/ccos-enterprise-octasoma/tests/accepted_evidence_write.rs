@@ -297,3 +297,90 @@ fn deterministic_preparation_errors_leave_the_owner_and_artifacts_unchanged() {
     assert_eq!(snapshot(), before);
     assert!(store.matches_evidence_receipt(&receipt));
 }
+
+#[test]
+fn bounded_batch_preserves_single_write_authority_and_order() {
+    use ccos_enterprise_octasoma::accepted_write::MAX_EVIDENCE_BATCH;
+    let a = Directory::new();
+    let b = Directory::new();
+    let batch = ProviderGenerationStore::initialize(
+        &a.0,
+        initial_projection(),
+        config(),
+        &initial_records(),
+    )
+    .unwrap();
+    let mut sequential = ProviderGenerationStore::initialize(
+        &b.0,
+        initial_projection(),
+        config(),
+        &initial_records(),
+    )
+    .unwrap();
+    let before =
+        fs::read(a.0.join(ccos_enterprise_octasoma::generation::PROVIDER_SELECTOR_FILE)).unwrap();
+    let writes = vec![
+        write("batch-a", b"entry A", [1.0, 0.0]),
+        write("batch-b", b"entry B", [0.0, 1.0]),
+    ];
+    assert!(matches!(
+        batch.prepare_unverified_evidence_batch(vec![]),
+        Err(AcceptedEvidenceWriteError::InvalidBatchSize)
+    ));
+    assert!(matches!(
+        batch.prepare_unverified_evidence_batch(vec![writes[0].clone(); MAX_EVIDENCE_BATCH + 1]),
+        Err(AcceptedEvidenceWriteError::InvalidBatchSize)
+    ));
+    assert!(matches!(
+        batch.prepare_unverified_evidence_batch(vec![writes[0].clone(), writes[0].clone()]),
+        Err(AcceptedEvidenceWriteError::DuplicateAsset(_))
+    ));
+    assert!(matches!(
+        batch.prepare_unverified_evidence_batch(vec![
+            writes[0].clone(),
+            write("empty", b"", [1.0, 0.0])
+        ]),
+        Err(AcceptedEvidenceWriteError::EmptyPayload)
+    ));
+    assert_eq!(
+        fs::read(a.0.join(ccos_enterprise_octasoma::generation::PROVIDER_SELECTOR_FILE)).unwrap(),
+        before
+    );
+    let prep = batch
+        .prepare_unverified_evidence_batch(writes.clone())
+        .unwrap();
+    assert_eq!(
+        fs::read(a.0.join(ccos_enterprise_octasoma::generation::PROVIDER_SELECTOR_FILE)).unwrap(),
+        before
+    );
+    let (batch, receipts) = batch.commit_prepared_evidence_batch(prep).unwrap();
+    for row in writes {
+        let prep = sequential.prepare_unverified_evidence(row).unwrap();
+        sequential = sequential.commit_prepared_evidence(prep).unwrap().0;
+    }
+    assert_eq!(batch.generation(), 1);
+    assert_eq!(sequential.generation(), 2);
+    assert_eq!(batch.governance(), sequential.governance());
+    assert_eq!(batch.recovered().digest(), sequential.recovered().digest());
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].asset_id, id("batch-a"));
+    assert_eq!(receipts[1].asset_id, id("batch-b"));
+    assert!(receipts.iter().all(|r| batch.matches_evidence_receipt(r)));
+    assert!(batch.matches_evidence_batch_receipts(&receipts));
+    assert!(!batch.matches_evidence_batch_receipts(&[]));
+    assert!(!batch.matches_evidence_batch_receipts(&[receipts[0].clone(), receipts[0].clone()]));
+    let mut invalid = receipts.clone();
+    invalid[1].image_digest[0] ^= 1;
+    assert!(!batch.matches_evidence_batch_receipts(&invalid));
+    invalid[1] = receipts[1].clone();
+    invalid[1].asset_id = id("verified-root");
+    assert!(!batch.matches_evidence_batch_receipts(&invalid));
+    assert!(!sequential.matches_evidence_batch_receipts(&receipts));
+    drop(batch);
+    let reopened = ProviderGenerationStore::open(&a.0, tenant()).unwrap();
+    assert!(reopened.matches_evidence_batch_receipts(&receipts));
+    assert_eq!(
+        reopened.recovered().digest(),
+        sequential.recovered().digest()
+    );
+}

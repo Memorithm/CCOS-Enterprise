@@ -9,7 +9,7 @@
 use std::fmt;
 
 use ccos_enterprise_ingest::RawArtifact;
-use ccos_enterprise_knowledge_model::{SourceId, TenantId};
+use ccos_enterprise_knowledge_model::{canonical_json_v1, SourceId, TenantId};
 use sha2::{Digest, Sha256};
 
 pub const NORMALIZATION_CONTRACT_VERSION: u32 = 1;
@@ -146,9 +146,7 @@ fn normalize_json(bytes: &[u8]) -> Result<String, NormalizeError> {
     let text = normalize_text(bytes)?;
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| NormalizeError::InvalidJson(error.to_string()))?;
-    let mut output = String::new();
-    write_canonical_json(&value, &mut output);
-    Ok(output)
+    canonical_json_v1(&value).map_err(|error| NormalizeError::InvalidJson(error.to_string()))
 }
 
 fn normalize_ndjson(bytes: &[u8]) -> Result<String, NormalizeError> {
@@ -164,49 +162,14 @@ fn normalize_ndjson(bytes: &[u8]) -> Result<String, NormalizeError> {
                 line: index + 1,
                 detail: error.to_string(),
             })?;
-        let mut canonical = String::new();
-        write_canonical_json(&value, &mut canonical);
+        let canonical =
+            canonical_json_v1(&value).map_err(|error| NormalizeError::InvalidNdjson {
+                line: index + 1,
+                detail: error.to_string(),
+            })?;
         normalized.push(canonical);
     }
     Ok(normalized.join("\n"))
-}
-
-/// Canonical JSON independent of serde_json's optional map-order implementation.
-fn write_canonical_json(value: &serde_json::Value, output: &mut String) {
-    match value {
-        serde_json::Value::Null => output.push_str("null"),
-        serde_json::Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        serde_json::Value::Number(value) => output.push_str(&value.to_string()),
-        serde_json::Value::String(value) => output.push_str(
-            &serde_json::to_string(value).expect("serializing a JSON string cannot fail"),
-        ),
-        serde_json::Value::Array(values) => {
-            output.push('[');
-            for (index, value) in values.iter().enumerate() {
-                if index > 0 {
-                    output.push(',');
-                }
-                write_canonical_json(value, output);
-            }
-            output.push(']');
-        }
-        serde_json::Value::Object(values) => {
-            output.push('{');
-            let mut keys: Vec<_> = values.keys().collect();
-            keys.sort_unstable();
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    output.push(',');
-                }
-                output.push_str(
-                    &serde_json::to_string(key).expect("serializing a JSON object key cannot fail"),
-                );
-                output.push(':');
-                write_canonical_json(&values[key], output);
-            }
-            output.push('}');
-        }
-    }
 }
 
 fn content_hash(bytes: &[u8]) -> String {

@@ -13,7 +13,7 @@ use std::fmt;
 
 use ccos_enterprise_ingest::RawArtifact;
 use ccos_enterprise_knowledge_model::{
-    AssertionKind, EvidenceId, EvidenceRecord, SourceId, TenantId,
+    canonical_json_v1, AssertionKind, EvidenceId, EvidenceRecord, SourceId, TenantId,
 };
 use ccos_enterprise_parse::{parse, ParseError, ParsedDocument, ParsedUnit};
 use sha2::{Digest, Sha256};
@@ -161,14 +161,14 @@ fn extract_json_document(
             detail: error.to_string(),
         })?;
     match value {
-        serde_json::Value::Object(map) => Ok(vec![candidate_from_object(raw, unit, 0, map)]),
+        serde_json::Value::Object(map) => Ok(vec![candidate_from_object(raw, unit, 0, map)?]),
         serde_json::Value::Array(values) => {
             let mut candidates = Vec::with_capacity(values.len());
             for (record_index, value) in values.into_iter().enumerate() {
                 let serde_json::Value::Object(map) = value else {
                     return Err(ExtractError::JsonTopLevelUnsupported { unit: unit.ordinal });
                 };
-                candidates.push(candidate_from_object(raw, unit, record_index, map));
+                candidates.push(candidate_from_object(raw, unit, record_index, map)?);
             }
             Ok(candidates)
         }
@@ -192,7 +192,7 @@ fn extract_ndjson(
         let serde_json::Value::Object(map) = value else {
             return Err(ExtractError::JsonTopLevelUnsupported { unit: unit.ordinal });
         };
-        candidates.push(candidate_from_object(raw, unit, 0, map));
+        candidates.push(candidate_from_object(raw, unit, 0, map)?);
     }
     Ok(candidates)
 }
@@ -202,26 +202,29 @@ fn candidate_from_object(
     unit: &ParsedUnit,
     record_index: usize,
     map: serde_json::Map<String, serde_json::Value>,
-) -> RecordCandidate {
+) -> Result<RecordCandidate, ExtractError> {
     let attributes = map
         .into_iter()
-        .map(|(key, value)| (key, extracted_value(value)))
-        .collect();
-    build_candidate(raw, unit, record_index, attributes)
+        .map(|(key, value)| extracted_value(value, unit.ordinal).map(|value| (key, value)))
+        .collect::<Result<_, _>>()?;
+    Ok(build_candidate(raw, unit, record_index, attributes))
 }
 
-fn extracted_value(value: serde_json::Value) -> ExtractedValue {
-    match value {
+fn extracted_value(value: serde_json::Value, unit: usize) -> Result<ExtractedValue, ExtractError> {
+    Ok(match value {
         serde_json::Value::Null => ExtractedValue::Null,
         serde_json::Value::Bool(value) => ExtractedValue::Bool(value),
         serde_json::Value::Number(value) => ExtractedValue::Number(value.to_string()),
         serde_json::Value::String(value) => ExtractedValue::String(value),
         nested @ (serde_json::Value::Array(_) | serde_json::Value::Object(_)) => {
-            let mut canonical = String::new();
-            write_canonical_json(&nested, &mut canonical);
+            let canonical =
+                canonical_json_v1(&nested).map_err(|error| ExtractError::InvalidJson {
+                    unit,
+                    detail: error.to_string(),
+                })?;
             ExtractedValue::Json(canonical)
         }
-    }
+    })
 }
 
 /// Preserve non-empty prose units as evidence-bound observations.
@@ -413,43 +416,6 @@ fn evidence_id(raw: &RawArtifact, locator: &str) -> EvidenceId {
     hasher.update([0]);
     hasher.update(locator.as_bytes());
     EvidenceId::new(format!("evidence:unit:{}", hex_lower(&hasher.finalize())))
-}
-
-fn write_canonical_json(value: &serde_json::Value, output: &mut String) {
-    match value {
-        serde_json::Value::Null => output.push_str("null"),
-        serde_json::Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        serde_json::Value::Number(value) => output.push_str(&value.to_string()),
-        serde_json::Value::String(value) => output.push_str(
-            &serde_json::to_string(value).expect("serializing a JSON string cannot fail"),
-        ),
-        serde_json::Value::Array(values) => {
-            output.push('[');
-            for (index, value) in values.iter().enumerate() {
-                if index > 0 {
-                    output.push(',');
-                }
-                write_canonical_json(value, output);
-            }
-            output.push(']');
-        }
-        serde_json::Value::Object(values) => {
-            output.push('{');
-            let mut keys: Vec<_> = values.keys().collect();
-            keys.sort_unstable();
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    output.push(',');
-                }
-                output.push_str(
-                    &serde_json::to_string(key).expect("serializing a JSON object key cannot fail"),
-                );
-                output.push(':');
-                write_canonical_json(&values[key], output);
-            }
-            output.push('}');
-        }
-    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {

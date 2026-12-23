@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ccos_enterprise_extract::ExtractedValue;
+use ccos_enterprise_knowledge_model::canonical_json_v1;
 use ccos_enterprise_ontology::{EntitySchema, Ontology, ValueType, Violation};
 use ccos_enterprise_resolution::EntityProposal;
 use serde_json::Value;
@@ -350,15 +351,24 @@ pub fn proposal_json_ld(
             .or_default()
             .push(extracted_value_json_ld(&fact.value, namespace)?);
     }
-    for (property, mut values) in grouped {
-        values.sort_by_key(canonical_json_value);
-        root.insert(property, Value::Array(values));
+    for (property, values) in grouped {
+        let mut keyed = values
+            .into_iter()
+            .map(|value| canonical_json_value(&value).map(|key| (key, value)))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Serialize each sort key once, not once per comparison. Stable ordering
+        // preserves the original order of any equal canonical values.
+        keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
+        root.insert(
+            property,
+            Value::Array(keyed.into_iter().map(|(_, value)| value).collect()),
+        );
     }
 
     let value = serde_json::to_value(root)
         .map_err(|error| SemanticError::JsonSerialization(error.to_string()))?;
     Ok(JsonLdDocument {
-        canonical: canonical_json_value(&value),
+        canonical: canonical_json_value(&value)?,
     })
 }
 
@@ -390,7 +400,7 @@ fn extracted_value_rdf(
             let parsed: Value = serde_json::from_str(value)
                 .map_err(|error| SemanticError::InvalidJson(error.to_string()))?;
             Ok(RdfTerm::literal(
-                canonical_json_value(&parsed),
+                canonical_json_value(&parsed)?,
                 namespace.json_datatype_iri(),
             ))
         }
@@ -534,47 +544,8 @@ fn write_literal(value: &str, output: &mut String) {
     }
 }
 
-fn canonical_json_value(value: &Value) -> String {
-    let mut output = String::new();
-    write_canonical_json(value, &mut output);
-    output
-}
-
-fn write_canonical_json(value: &Value, output: &mut String) {
-    match value {
-        Value::Null => output.push_str("null"),
-        Value::Bool(value) => output.push_str(if *value { "true" } else { "false" }),
-        Value::Number(value) => output.push_str(&value.to_string()),
-        Value::String(value) => output.push_str(
-            &serde_json::to_string(value).expect("serializing a JSON string cannot fail"),
-        ),
-        Value::Array(values) => {
-            output.push('[');
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    output.push(',');
-                }
-                write_canonical_json(value, output);
-            }
-            output.push(']');
-        }
-        Value::Object(values) => {
-            output.push('{');
-            let mut keys: Vec<_> = values.keys().collect();
-            keys.sort();
-            for (index, key) in keys.into_iter().enumerate() {
-                if index != 0 {
-                    output.push(',');
-                }
-                output.push_str(
-                    &serde_json::to_string(key).expect("serializing a JSON object key cannot fail"),
-                );
-                output.push(':');
-                write_canonical_json(&values[key], output);
-            }
-            output.push('}');
-        }
-    }
+fn canonical_json_value(value: &Value) -> Result<String, SemanticError> {
+    canonical_json_v1(value).map_err(|error| SemanticError::JsonSerialization(error.to_string()))
 }
 
 fn hash_part(hasher: &mut Sha256, bytes: &[u8]) {

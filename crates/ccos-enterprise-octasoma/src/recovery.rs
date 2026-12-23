@@ -408,48 +408,81 @@ impl RecoveredGovernedMemory {
         let authority = self.authority.projection();
         let mut report = DocumentIndexRebuild::default();
         for record in &self.records {
-            if record.forgotten {
-                report.skipped_inactive += 1;
-                continue;
-            }
-            let descriptor = authority
-                .graph
-                .descriptor(&record.asset_id)
-                .ok_or(RecoveryError::Invalid("record descriptor missing"))?;
-            if authority.graph.state(&record.asset_id) != Some(MemoryAssetState::Active) {
-                report.skipped_inactive += 1;
-                continue;
-            }
-            if !authority
-                .loadout
-                .bindings()
-                .any(|binding| binding.space == descriptor.space)
-            {
-                report.skipped_out_of_loadout += 1;
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&record.payload) else {
-                report.skipped_non_text += 1;
+            let Some(write) = self.indexable_document(record, &mut report)? else {
                 continue;
             };
-            if text.trim().is_empty() {
-                report.skipped_non_text += 1;
-                continue;
-            }
-            match memory.insert_document(TenantScope::new(
-                authority.tenant.clone(),
-                GovernedDocumentWrite {
-                    asset_id: &record.asset_id,
-                    space: &descriptor.space,
-                    text,
-                },
-            )) {
+            match memory.insert_document(TenantScope::new(authority.tenant.clone(), write)) {
                 Ok(()) => report.indexed += 1,
                 Err(DocumentMemoryError::Flagged { .. }) => report.refused_by_guard += 1,
                 Err(_) => return Err(RecoveryError::Invalid("document index rebuild failed")),
             }
         }
         Ok(report)
+    }
+
+    /// Check the entire accepted projection before extending a lexical derived index.
+    /// No source row is trusted solely because it appeared in an earlier generation.
+    /// On any error the caller must discard the possibly partially extended index.
+    pub fn try_extend_document_index<E, F, S>(
+        &self,
+        memory: &mut GovernedDocumentMemory<E, F, S>,
+    ) -> Result<bool, RecoveryError>
+    where
+        E: Encoder,
+        F: Fn() -> E,
+        S: IngestScorer,
+    {
+        let mut report = DocumentIndexRebuild::default();
+        let mut writes = Vec::new();
+        for record in &self.records {
+            if let Some(write) = self.indexable_document(record, &mut report)? {
+                writes.push(write);
+            }
+        }
+        memory
+            .try_extend_lexical_projection(&self.authority.projection().tenant, &writes)
+            .map_err(|_| RecoveryError::Invalid("document index extension failed"))
+    }
+
+    fn indexable_document<'a>(
+        &'a self,
+        record: &'a RecoveryRecord,
+        report: &mut DocumentIndexRebuild,
+    ) -> Result<Option<GovernedDocumentWrite<'a>>, RecoveryError> {
+        let authority = self.authority.projection();
+        if record.forgotten {
+            report.skipped_inactive += 1;
+            return Ok(None);
+        }
+        let descriptor = authority
+            .graph
+            .descriptor(&record.asset_id)
+            .ok_or(RecoveryError::Invalid("record descriptor missing"))?;
+        if authority.graph.state(&record.asset_id) != Some(MemoryAssetState::Active) {
+            report.skipped_inactive += 1;
+            return Ok(None);
+        }
+        if !authority
+            .loadout
+            .bindings()
+            .any(|binding| binding.space == descriptor.space)
+        {
+            report.skipped_out_of_loadout += 1;
+            return Ok(None);
+        }
+        let Ok(text) = std::str::from_utf8(&record.payload) else {
+            report.skipped_non_text += 1;
+            return Ok(None);
+        };
+        if text.trim().is_empty() {
+            report.skipped_non_text += 1;
+            return Ok(None);
+        }
+        Ok(Some(GovernedDocumentWrite {
+            asset_id: &record.asset_id,
+            space: &descriptor.space,
+            text,
+        }))
     }
 
     /// Recall only after exact tenant, current-generation and loadout checks.

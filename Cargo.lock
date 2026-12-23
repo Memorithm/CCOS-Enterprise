@@ -224,6 +224,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccos-enterprise-corpus"
+version = "0.1.0-pre"
+dependencies = [
+ "ccos-enterprise-envelope",
+ "ccos-enterprise-tenancy",
+ "chacha20poly1305",
+ "memchr",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
 name = "ccos-enterprise-decision"
 version = "0.1.0-pre"
 dependencies = [

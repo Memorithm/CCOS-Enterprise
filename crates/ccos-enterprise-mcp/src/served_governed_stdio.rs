@@ -5,6 +5,12 @@
 //! governance settlement. It owns no independent authorization state.
 
 use super::*;
+use ccos_enterprise_mcp::governed_advanced_qpages::{
+    advanced_kind, advanced_variant, parse_advanced_arguments, AdvancedArguments,
+};
+use ccos_enterprise_mcp::governed_connections::{
+    connection_mode, parse_connection_arguments, ConnectionArguments,
+};
 use ccos_enterprise_mcp::governed_context_tool::ResultJsonLimit;
 use ccos_enterprise_mcp::governed_qpage_result::{
     pack_governed_cost_bounded_result, GOVERNED_COST_BOUNDED_RECALL_TOOL,
@@ -18,6 +24,7 @@ use ccos_enterprise_memory::{
     MemoryRecallBudget, MemorySpace, MemoryValidationState,
 };
 use ccos_enterprise_provider_adapter::generation::ProviderGenerationStore;
+use ccos_enterprise_qpages::connections::ReadMode;
 use ccos_enterprise_qpages::AdvancedQPageVariant;
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 
@@ -32,6 +39,8 @@ struct GovernedContextArguments {
 enum GovernedRead {
     Context(GovernedContextArguments),
     DocumentRecall(DocumentRecallArguments),
+    Connections(ReadMode, ConnectionArguments),
+    Advanced(AdvancedArguments),
 }
 
 /// Document index derived from one provider generation: lexical-only (BM25) by default, dense or
@@ -79,7 +88,18 @@ impl Server {
         arguments: &Value,
     ) -> Result<Value, (i64, String)> {
         let cost_bounded = request.tool == GOVERNED_COST_BOUNDED_RECALL_TOOL;
-        let parsed = if request.tool == GOVERNED_DOCUMENT_RECALL_TOOL || cost_bounded {
+        let connection = connection_mode(&request.tool);
+        let advanced = advanced_kind(&request.tool);
+        let parsed = if let Some(kind) = advanced {
+            GovernedRead::Advanced(
+                parse_advanced_arguments(kind, arguments).map_err(|error| (-32602, error))?,
+            )
+        } else if let Some(mode) = connection {
+            GovernedRead::Connections(
+                mode,
+                parse_connection_arguments(arguments).map_err(|error| (-32602, error))?,
+            )
+        } else if request.tool == GOVERNED_DOCUMENT_RECALL_TOOL || cost_bounded {
             GovernedRead::DocumentRecall(
                 parse_document_recall_arguments(arguments)
                     .map_err(|error| (-32602, error.to_string()))?,
@@ -108,7 +128,13 @@ impl Server {
             request,
             model: &meta.model,
             cost_tokens: self.config.call_cost_tokens,
-            variant: cost_bounded.then_some(AdvancedQPageVariant::CostBounded),
+            variant: if let Some(kind) = advanced {
+                Some(advanced_variant(kind))
+            } else if connection.is_some() {
+                Some(AdvancedQPageVariant::Hierarchical)
+            } else {
+                cost_bounded.then_some(AdvancedQPageVariant::CostBounded)
+            },
             justification: None,
         }) {
             Outcome::Forwarded => {
@@ -161,6 +187,10 @@ impl Server {
                     GovernedRead::DocumentRecall(parsed) => {
                         self.read_governed_documents(request, parsed)
                     }
+                    GovernedRead::Connections(mode, parsed) => {
+                        self.read_governed_connections(request, *mode, *parsed)
+                    }
+                    GovernedRead::Advanced(parsed) => self.read_governed_advanced(request, parsed),
                 };
                 let (success, output_sha256) = match &result {
                     Ok(value) => (
@@ -264,6 +294,41 @@ impl Server {
             }
         }
         Ok(response)
+    }
+
+    fn read_governed_connections(
+        &self,
+        request: &GatewayRequest,
+        mode: ReadMode,
+        args: ConnectionArguments,
+    ) -> Result<Value, String> {
+        let tenant = TenantId::validated(&request.tenant).ok_or("invalid connection tenant")?;
+        let store = self
+            .governed_memory
+            .as_ref()
+            .ok_or("connection provider unavailable")?;
+        let catalog = self
+            .connection_catalog
+            .as_ref()
+            .ok_or("connection catalog unavailable")?;
+        catalog.plan(self.front_door.deployment(), store, &tenant, mode, args)
+    }
+
+    fn read_governed_advanced(
+        &self,
+        request: &GatewayRequest,
+        args: &AdvancedArguments,
+    ) -> Result<Value, String> {
+        let tenant = TenantId::validated(&request.tenant).ok_or("invalid advanced QPage tenant")?;
+        let store = self
+            .governed_memory
+            .as_ref()
+            .ok_or("advanced QPage provider unavailable")?;
+        let catalog = self
+            .connection_catalog
+            .as_ref()
+            .ok_or("advanced QPage catalog unavailable")?;
+        catalog.plan_advanced(self.front_door.deployment(), store, &tenant, args)
     }
 
     fn read_governed_context(

@@ -4,7 +4,7 @@
 //! caller supplies the complete ordered record set from an authoritative source.
 //! It is not a checkpoint exporter for an arbitrary already-live adapter.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use ccos_enterprise_memory::{
     GovernedMemoryContextAssembly, GovernedMemoryProjection, GovernedMemoryProjectionError,
     GovernedMemorySnapshot, GovernedRecallGateError, GovernedRecallTrustPolicy,
     GovernedSemanticMemoryProviderExt, MemoryAssetState, MemoryContextBudget, MemoryContextError,
-    MemoryRecallBudgetError,
+    MemoryRecallBudgetError, MemoryValidationState,
 };
 use ccos_enterprise_tenancy::TenantScope;
 use serde::ser::SerializeSeq;
@@ -368,10 +368,119 @@ pub struct RecoveredGovernedMemory {
     records: Vec<RecoveryRecord>,
 }
 
+/// A checked content identity, not an export of provider payloads. Scope and
+/// loadout are derived from the exact selected generation, not caller labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedAssetDigest {
+    pub payload_sha256: [u8; 32],
+    pub bootstrap: bool,
+    pub on_demand: bool,
+}
+
 impl RecoveredGovernedMemory {
     /// Receipt identifying the complete recovered input generation.
     pub fn digest(&self) -> [u8; 32] {
         self.digest
+    }
+
+    /// Return digests only for requested non-forgotten, active, verified
+    /// assets in a governed loadout. This metadata projection is intended to
+    /// be built once per selected image; it does not authorize a request. No
+    /// raw payload or embedding is exported and no trust is inferred from a
+    /// hash. Reopening/advancing requires a separately checked identity.
+    pub fn verified_asset_digests(
+        &self,
+        expected_tenant: &ccos_enterprise_tenancy::TenantId,
+        expected_image: [u8; 32],
+        requested: &BTreeSet<MemoryAssetId>,
+    ) -> Result<BTreeMap<MemoryAssetId, VerifiedAssetDigest>, RecoveryError> {
+        let current = self.authority.projection();
+        if expected_tenant != &current.tenant {
+            return Err(RecoveryError::TenantMismatch);
+        }
+        if expected_image != self.digest {
+            return Err(RecoveryError::DigestMismatch);
+        }
+        if requested.len() > MAX_RECORDS {
+            return Err(RecoveryError::Limit("verified asset identity count"));
+        }
+        let mut output = BTreeMap::new();
+        for record in &self.records {
+            if record.forgotten || !requested.contains(&record.asset_id) {
+                continue;
+            }
+            if current.graph.state(&record.asset_id) != Some(MemoryAssetState::Active) {
+                continue;
+            }
+            let Some(descriptor) = current.graph.descriptor(&record.asset_id) else {
+                continue;
+            };
+            if !current
+                .trust
+                .get(&record.asset_id)
+                .is_some_and(|trust| trust.state() == MemoryValidationState::Verified)
+            {
+                continue;
+            }
+            let Some(binding) = current
+                .loadout
+                .bindings()
+                .find(|binding| binding.space == descriptor.space)
+            else {
+                continue;
+            };
+            output.insert(
+                record.asset_id.clone(),
+                VerifiedAssetDigest {
+                    payload_sha256: Sha256::digest(&record.payload).into(),
+                    bootstrap: binding.usage.allows_bootstrap(),
+                    on_demand: binding.usage.allows_on_demand(),
+                },
+            );
+        }
+        Ok(output)
+    }
+
+    /// Exact lexical inputs for a bounded, independently declared QPage set.
+    /// Uses the existing Core tokenizer and current verified on-demand gate;
+    /// no raw text/embeddings leave the provider. This is startup indexing,
+    /// not an inference-time scan or a relevance/authority guarantee.
+    pub fn verified_asset_terms(
+        &self,
+        expected_tenant: &ccos_enterprise_tenancy::TenantId,
+        expected_image: [u8; 32],
+        requested: &BTreeSet<MemoryAssetId>,
+    ) -> Result<BTreeMap<MemoryAssetId, Vec<String>>, RecoveryError> {
+        let verified = self.verified_asset_digests(expected_tenant, expected_image, requested)?;
+        let mut result = BTreeMap::new();
+        let mut total = 0usize;
+        for record in &self.records {
+            if !verified
+                .get(&record.asset_id)
+                .is_some_and(|receipt| receipt.on_demand)
+            {
+                continue;
+            }
+            if record.payload.len() > 65_536 {
+                return Err(RecoveryError::Limit("hierarchical page text bytes"));
+            }
+            let text = std::str::from_utf8(&record.payload)
+                .map_err(|_| RecoveryError::Invalid("hierarchical lexical page is not UTF-8"))?;
+            let terms: BTreeSet<_> = ccos_core::retrieval::bm25_tokenize(text)
+                .into_iter()
+                .collect();
+            if terms.len() > 4096 {
+                return Err(RecoveryError::Limit("hierarchical page unique terms"));
+            }
+            total = total
+                .checked_add(terms.len())
+                .ok_or(RecoveryError::Limit("hierarchical lexical terms overflow"))?;
+            if total > 1_000_000 {
+                return Err(RecoveryError::Limit("hierarchical lexical total terms"));
+            }
+            result.insert(record.asset_id.clone(), terms.into_iter().collect());
+        }
+        Ok(result)
     }
 
     /// Count includes forgotten records, preserving append-only quota accounting.

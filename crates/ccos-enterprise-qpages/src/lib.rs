@@ -10,11 +10,13 @@ use std::collections::BTreeSet;
 
 pub mod budget;
 pub mod causal;
+pub mod connections;
 pub mod evidence;
 pub mod federated;
 pub mod hierarchy;
 pub mod policy;
 pub mod probabilistic;
+pub mod served_evidence;
 pub mod temporal;
 
 /// The ten advanced Q-Page variants planned for the product line.

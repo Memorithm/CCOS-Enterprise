@@ -135,6 +135,18 @@ def note(deployment, text):
     )
 
 
+def fill_key_file(root):
+    """As many old keys as it can hold: a rotation must first make room."""
+    path = root / "key.json"
+    content = json.loads(path.read_text())
+    while len(content["keys"]) < 64:
+        content["keys"].append({"id": f"local-{os.urandom(8).hex()}", "secret": os.urandom(32).hex()})
+    with open(path, "w") as file:
+        json.dump(content, file)
+        file.flush()
+        os.fsync(file.fileno())
+
+
 IMPORT = ("documents", "import", "new", "--verify", "--reason", "test")
 PURGE = ("documents", "purge", "--name", "kept.txt", "--yes")
 RESTORE = (
@@ -197,6 +209,7 @@ SCENARIOS = {
     "purge": (PURGE, None, purge_state, purged),
     "serve": (("serve",), "second", intact, noted),
     "rotate-key": (("rotate-key", "--forget-old-keys"), None, intact, intact),
+    "rotate-full-key-file": (("rotate-key", "--forget-old-keys"), None, intact, intact),
     "backup": (("backup", "--to", "backups"), None, intact, second_backup),
     "restore": (RESTORE, None, intact, restored),
 }
@@ -252,6 +265,8 @@ def attempt(tool, base, name, kind, count, power, full):
     command, text, after, final = SCENARIOS[name]
     place = Place(base, power)
     with place as root:
+        if name == "rotate-full-key-file":
+            fill_key_file(root)
         deployment = Deployment(tool, root)
         stdin = note(deployment, text) if text else None
         done, completed = deployment.interrupted(kind, count, full, *command, stdin=stdin)
@@ -302,6 +317,8 @@ def uninterrupted(tool, base, name):
     """The scenario itself must work, or no interruption would mean anything."""
     command, text, _, final = SCENARIOS[name]
     with Place(base, False) as root:
+        if name == "rotate-full-key-file":
+            fill_key_file(root)
         deployment = Deployment(tool, root)
         deployment.run(*command, stdin=note(deployment, text) if text else None)
         final(deployment)

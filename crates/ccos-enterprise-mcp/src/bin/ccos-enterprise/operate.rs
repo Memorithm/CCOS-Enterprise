@@ -274,6 +274,7 @@ pub fn doctor(args: &Args) -> Result<(), String> {
     match home.try_session()? {
         None => println!("ok  a client is connected; its server and notes were not tested"),
         Some(session) => {
+            let busy = home.activity()?;
             let store = home.open_provider()?;
             let (mut notes, mut verified, mut bytes) = (0, 0, 0);
             for record in store.operator_records().filter(|record| !record.purged) {
@@ -283,6 +284,7 @@ pub fn doctor(args: &Args) -> Result<(), String> {
             }
             println!("ok  notes: {notes}, {verified} verified, {bytes} of {MAX_TOTAL_BYTES} bytes");
             drop(store);
+            drop(busy);
             drop(session);
             println!("ok  server started and listed {} tools", probe(&home)?);
         }
@@ -291,6 +293,38 @@ pub fn doctor(args: &Args) -> Result<(), String> {
         println!("WARN code memory is on: its content is not encrypted");
     }
     Ok(())
+}
+
+/// Put a new signing key, the documents and the notes under the active key.
+/// Returns the identifier of the signing key.
+fn renew(home: &Home, cipher: &Arc<EnvelopeCipher>) -> Result<String, String> {
+    let mut secrets = Secrets::open(
+        cipher,
+        &fs::read(home.root.join(KEYS_FILE))
+            .map_err(|error| format!("cannot read the sealed keys: {error}"))?,
+    )?;
+    secrets.renew_signing_key();
+    replace(&home.root.join(KEYS_FILE), &secrets.seal(cipher)?)?;
+    let mut corpus =
+        Writer::open(&home.corpus_dir(), Arc::clone(cipher)).map_err(|error| error.to_string())?;
+    corpus
+        .rewrap()
+        .map_err(|error| format!("cannot renew the key of the documents: {error}"))?;
+    let (notes, receipt) = home
+        .open_provider_with(cipher)?
+        .rotate_encryption(&home.config.tenant_id()?)
+        .map_err(|error| format!("cannot renew the key of the notes: {error}"))?;
+    let renewed = notes
+        .matches_encryption_receipt(&receipt)
+        .map_err(|error| format!("cannot check the notes: {error}"))?;
+    if !renewed {
+        return Err("some notes still use the old key; run `rotate-key` again".into());
+    }
+    drop(notes);
+    // Unfinished answers were sealed with the old key.
+    remove(&home.answers_dir())?;
+    private_dir(&home.answers_dir(), false)?;
+    Ok(secrets.issuer_kid.clone())
 }
 
 /// Replace the master key and the signing key. Every step leaves a deployment
@@ -321,54 +355,35 @@ pub fn rotate_key(args: &Args) -> Result<(), String> {
             .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?;
         replace(&target, &encoded)
     };
+    let mut forgotten = 0;
     if let Some(keyring) = &mut keyring {
+        if keyring.is_full() {
+            if !args.has("forget-old-keys") {
+                return Err("the key file holds too many old keys; add --forget-old-keys".into());
+            }
+            // Makes room for the new key. An interrupted rotation may have left
+            // data under any old key, so the active one takes everything first.
+            renew(&home, &open_key_file(&path, &home.config.tenant)?)?;
+            forgotten += keyring.forget_retired();
+            store_keyring(keyring)?;
+        }
         keyring
             .rotate()
-            .map_err(|_| "the key file holds too many old keys; add --forget-old-keys")?;
+            .map_err(|error| format!("cannot make a new key: {error}"))?;
         store_keyring(keyring)?;
     }
     let cipher = open_key_file(&path, &home.config.tenant)?;
+    let issuer_kid = renew(&home, &cipher)?;
 
-    let mut secrets = Secrets::open(
-        &cipher,
-        &fs::read(home.root.join(KEYS_FILE))
-            .map_err(|error| format!("cannot read the sealed keys: {error}"))?,
-    )?;
-    secrets.renew_signing_key();
-    replace(&home.root.join(KEYS_FILE), &secrets.seal(&cipher)?)?;
-    let mut corpus =
-        Writer::open(&home.corpus_dir(), Arc::clone(&cipher)).map_err(|error| error.to_string())?;
-    corpus
-        .rewrap()
-        .map_err(|error| format!("cannot renew the key of the documents: {error}"))?;
-    let (notes, receipt) = home
-        .open_provider_with(&cipher)?
-        .rotate_encryption(&home.config.tenant_id()?)
-        .map_err(|error| format!("cannot renew the key of the notes: {error}"))?;
-    let renewed = notes
-        .matches_encryption_receipt(&receipt)
-        .map_err(|error| format!("cannot check the notes: {error}"))?;
-    if !renewed {
-        return Err("some notes still use the old key; run `rotate-key` again".into());
+    if let Some(mut keyring) = keyring.filter(|_| args.has("forget-old-keys")) {
+        forgotten += keyring.forget_retired();
+        store_keyring(&keyring)?;
     }
-    drop(notes);
-    // Unfinished answers were sealed with the old key.
-    remove(&home.answers_dir())?;
-    private_dir(&home.answers_dir(), false)?;
-
-    let forgotten = match keyring {
-        Some(mut keyring) if args.has("forget-old-keys") => {
-            let forgotten = keyring.forget_retired();
-            store_keyring(&keyring)?;
-            forgotten
-        }
-        _ => 0,
-    };
     home.journal(
         "rotate-key",
         "completed",
         json!({
-            "issuer_kid": secrets.issuer_kid, "key": cipher.active_key(), "forgotten": forgotten
+            "issuer_kid": issuer_kid, "key": cipher.active_key(), "forgotten": forgotten
         }),
     )?;
     drop(home);

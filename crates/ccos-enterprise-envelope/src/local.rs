@@ -131,9 +131,14 @@ impl Keyring {
         self.keys.iter().map(|(id, _)| id.as_str())
     }
 
+    /// No key can be added until old ones are forgotten.
+    pub fn is_full(&self) -> bool {
+        self.keys.len() >= MAX_KEYS
+    }
+
     /// Add a random key and make it active.
     pub fn rotate(&mut self) -> Result<(), EnvelopeError> {
-        if self.keys.len() == MAX_KEYS {
+        if self.is_full() {
             return Err(EnvelopeError::Limit);
         }
         let mut id = [0u8; 8];

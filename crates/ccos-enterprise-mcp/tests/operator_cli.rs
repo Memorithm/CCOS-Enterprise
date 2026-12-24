@@ -13,6 +13,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ccos_enterprise_envelope::local::Keyring;
 use serde_json::{json, Value};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -744,6 +745,55 @@ fn keys_rotate_and_old_ones_can_be_forgotten() {
     // A stolen copy of the old key file opens nothing any more.
     fs::write(workspace.path("home.key.json"), old).unwrap();
     assert!(!workspace.run(&["doctor"]).status.success());
+}
+
+#[test]
+fn a_full_key_file_makes_room_for_a_new_key() {
+    let workspace = Workspace::installed();
+    workspace.document("a.txt", "The office is in Lyon.");
+    workspace.import_verified();
+    let path = workspace.path("home.key.json");
+    // As many interrupted rotations leave it: the data is under the first key.
+    let mut keyring = Keyring::decode(&fs::read(&path).unwrap()).unwrap();
+    while !keyring.is_full() {
+        keyring.rotate().unwrap();
+    }
+    fs::write(&path, &*keyring.encode().unwrap()).unwrap();
+
+    assert!(workspace
+        .refused(&["rotate-key"])
+        .contains("--forget-old-keys"));
+    workspace.ok(&["doctor"]);
+    workspace.ok(&["rotate-key", "--forget-old-keys"]);
+    let left = Keyring::decode(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(left.ids().count(), 1);
+    assert_ne!(left.active(), keyring.active());
+    let mut client = Client::connect(&workspace);
+    assert!(client.search("office").contains("Lyon"));
+    client.close();
+    workspace.ok(&["rotate-key"]);
+}
+
+#[test]
+fn notes_do_not_change_while_a_backup_copies_them() {
+    let workspace = Workspace::installed();
+    let mut client = Client::connect(&workspace);
+    client.call(
+        "memory_evidence_write",
+        json!({"text": "Prefers phone calls", "evidence_ref": "x"}),
+    );
+    client.close();
+    // What a backup holds while it copies the notes.
+    let copying = fs::File::open(workspace.path("home/activity.lock")).unwrap();
+    copying.lock().unwrap();
+    let mut verify = workspace
+        .command(&["notes", "verify", "--all-pending", "--reason", "checked"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(verify.try_wait().unwrap().is_none(), "it must wait");
+    drop(copying);
+    assert!(verify.wait().unwrap().success());
 }
 
 #[test]

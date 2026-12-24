@@ -39,6 +39,11 @@ ccos-enterprise doctor
 The three names use lowercase letters, digits, `-` and `_`. They are recorded in
 every audit entry and cannot be changed later.
 
+`init` also writes a **key file** beside the deployment, here
+`$HOME/ccos-support.key.json`. Documents, notes and backups are encrypted with it.
+Copy it now to a safe place, away from the backups: without it nothing can be
+read again, by anyone.
+
 ## 3. Add documents
 
 ```bash
@@ -47,17 +52,22 @@ ccos-enterprise documents list --pending
 ccos-enterprise documents verify --all-pending --reason "Reviewed by the support lead"
 ```
 
-Only UTF-8 text is read (`.txt`, `.md`, `.markdown`, `.rst`, `.adoc`, `.csv` inside
-directories). Convert PDF and office files to text first.
+Text files are read (`.txt`, `.md`, `.markdown`, `.rst`, `.adoc`, `.csv` inside
+directories; `--ext` changes the list). For other formats, name a program that
+prints their text: `--converter 'pdf=pdftotext {} -'`.
 
-An imported document is **not** recalled until you verify it. If the files are
-already approved, do both at once:
+An imported document is **not** used until you verify it. If the files are already
+approved, do both at once:
 
 ```bash
 ccos-enterprise documents import ./handbook --verify --reason "Approved handbook v3"
 ```
 
-## 4. Connect an MCP client
+An interrupted import resumes when you run it again.
+
+## 4. Connect a model
+
+**An assistant that supports MCP** (it searches, reads and counts by itself):
 
 ```bash
 ccos-enterprise client-config
@@ -65,13 +75,25 @@ ccos-enterprise client-config
 
 Copy the printed `mcpServers` entry into the configuration file of your MCP client
 and restart it. The client starts and stops the server by itself. Then ask it, for
-example: "Search the document memory for the refund period."
+example: "Search the documents for the refund period."
+
+**Any model with an OpenAI-compatible interface**, local or remote:
+
+```bash
+ccos-enterprise ask-model --endpoint http://127.0.0.1:8080/v1 --model my-model \
+  --context-tokens 32768
+ccos-enterprise ask "What is the refund period?"
+ccos-enterprise ask --read-all "List every exception to the refund period."
+```
+
+`ask` sends the closest passages and cites them. `--read-all` makes the model read
+every document in turn, however many there are.
 
 ## 5. Back up
 
-Close the client, then:
-
 ```bash
 ccos-enterprise backup --to /mnt/backup/ccos
-ccos-enterprise backup-verify --from /mnt/backup/ccos --tenant support
 ```
+
+It can run while a client is connected. Run it again whenever you like: only what
+changed is added.

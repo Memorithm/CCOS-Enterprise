@@ -8,9 +8,11 @@
   is protected by operator-managed volume encryption, which the
   [production data-at-rest profile](DATA_AT_REST_PRODUCTION.md) requires to be
   declared.
-- **Default installation**: `ccos-enterprise init` creates a **plaintext** home
-  and does not configure Vault. Tenant isolation is then path namespacing plus
-  admission gates; use an encrypted disk. See [Deployment](DEPLOYMENT.md).
+- **Default installation**: `ccos-enterprise init` creates an **encrypted** home.
+  Documents (`ccos-enterprise-corpus`), notes, signing key and backups are sealed
+  with a local key file kept outside the home; governance, audit and execution
+  journals, which hold no document text, are not. Vault is not required. See
+  [Deployment](DEPLOYMENT.md#security).
 - **In transit**: TLS terminated at the reverse proxy; internal listeners are
   loopback-only (same posture as the license server).
 - **Key management**: build-time public-key baking (Core `build.rs` keyring);

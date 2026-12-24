@@ -35,6 +35,12 @@ ccos-enterprise documents import ./handbook --verify --reason "Approved handbook
 ccos-enterprise client-config   # entry to paste into a standard MCP client
 ```
 
+The deployment is encrypted, survives a power cut at any point, and holds far more
+text than a model can read at once: 26.5 million tokens were imported in 4.4 seconds
+and are searched in 18 milliseconds. The connected model searches, reads and counts
+in them; `ccos-enterprise ask --read-all` can also make it read every document in
+turn. The context window of the model itself does not change.
+
 The [Quickstart](docs/QUICKSTART.md) goes from the build to a connected assistant.
 [Installing and operating](docs/DEPLOYMENT.md) covers containers, backup, security and
 the current limits: one host, one tenant, one client at a time, pre-release formats.
@@ -216,6 +222,7 @@ Selected crates:
 | `ccos-enterprise-memory` | governed recall, context and bundle contracts |
 | `ccos-enterprise-octasoma` | tenant-isolated provider integration |
 | `ccos-enterprise-envelope` | tenant envelope encryption |
+| `ccos-enterprise-corpus` | encrypted document store and search, larger than memory |
 | `ccos-enterprise-backup` | backup manifests and restore gates |
 | `ccos-enterprise-observability` | bounded metrics and audit correlation |
 | `ccos-enterprise-mcp` | governed MCP front door, stdio server and the `ccos-enterprise` operator command |

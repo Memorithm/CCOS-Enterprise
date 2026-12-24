@@ -16,20 +16,23 @@
 //! processes them, so no response can be lost across a restart.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use ccos_enterprise_mcp::corpus_tools::is_corpus_tool;
 use ccos_enterprise_mcp::{
-    GOVERNED_EVIDENCE_WRITE_TOOL, GOVERNED_KEY_ROTATE_TOOL, GOVERNED_PURGE_TOOL,
+    GOVERNED_DOCUMENT_RECALL_TOOL, GOVERNED_EVIDENCE_WRITE_TOOL, GOVERNED_KEY_ROTATE_TOOL,
+    GOVERNED_PURGE_TOOL,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::args::Args;
-use crate::documents::{embed, MAX_CHUNK_BYTES};
 use crate::home::{hex, now, Home};
-use crate::identity::{mint, public_key_hex, random_hex};
+use crate::identity::random_hex;
+use crate::notes::{embed, MAX_NOTE_BYTES};
 
 const SERVER_BINARY: &str = "ccos-enterprise-mcp-server";
 /// Only host kind the server admits for ordinary calls. The audit trail tells
@@ -63,7 +66,6 @@ struct ServerProcess {
 
 impl ServerProcess {
     fn spawn(home: &Home) -> Result<Self, String> {
-        let seed = home.seed()?;
         let config = &home.config;
         let mut command = Command::new(server_binary()?);
         // Settings come from the home alone, never from the client's shell.
@@ -77,12 +79,12 @@ impl ServerProcess {
             .envs(&config.server_options)
             .env("CCOS_ENTERPRISE_TENANT", &config.tenant)
             .env("CCOS_ENTERPRISE_AUDIENCE", &config.audience)
-            .env("CCOS_ENTERPRISE_ISSUER_KID", &config.issuer_kid)
+            .env("CCOS_ENTERPRISE_ISSUER_KID", &home.secrets.issuer_kid)
             .env(
                 "CCOS_ENTERPRISE_ISSUER_PUBLIC_KEY_HEX",
-                public_key_hex(&seed),
+                home.secrets.public_key_hex(),
             )
-            .env("CCOS_ENTERPRISE_IDENTITY_TOKEN", mint(config, &seed)?)
+            .env("CCOS_ENTERPRISE_IDENTITY_TOKEN", home.secrets.mint(config)?)
             .env("CCOS_ENTERPRISE_MODEL", &config.model)
             .env(
                 "CCOS_ENTERPRISE_TOKEN_BUDGET",
@@ -94,6 +96,13 @@ impl ServerProcess {
             )
             .env("CCOS_ENTERPRISE_STATE_DIR", home.state_dir())
             .env("CCOS_ENTERPRISE_GOVERNED_MEMORY_ROOT", home.provider_dir())
+            .env("CCOS_ENTERPRISE_ENVELOPE_CONFIG", home.key_file())
+            .env("CCOS_ENTERPRISE_CORPUS_ROOT", home.corpus_dir())
+            .env("CCOS_ENTERPRISE_CRASH_RECOVERY", "1")
+            .env(
+                "CCOS_ENTERPRISE_CORE_TOOLS",
+                if config.code_memory { "1" } else { "0" },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let started = now()?;
@@ -158,6 +167,7 @@ pub fn probe(home: &Home) -> Result<usize, String> {
 
 struct Bridge<'a> {
     home: &'a Home,
+    _session: File,
     /// Absent only while a renewal is in progress or after it failed.
     server: Option<ServerProcess>,
     initialize: Value,
@@ -177,6 +187,8 @@ impl<'a> Bridge<'a> {
                 "clientInfo": {"name": HOST_PROFILE, "version": env!("CARGO_PKG_VERSION")}
             }
         });
+        let session = home.session()?;
+        let _busy = home.activity()?;
         let mut server = ServerProcess::spawn(home)?;
         server.request(&initialize)?;
         let listed = server.request(&json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}))?;
@@ -186,6 +198,7 @@ impl<'a> Bridge<'a> {
         let names = portable_names(tools.iter().filter_map(|tool| tool["name"].as_str()));
         Ok(Self {
             home,
+            _session: session,
             server: Some(server),
             initialize,
             agent: "mcp-client".into(),
@@ -246,10 +259,23 @@ impl<'a> Bridge<'a> {
             }
             _ => {}
         }
+        let _busy = self.home.activity()?;
         self.renew_if_due()?;
         let mut response = self.server()?.request(&forwarded)?;
         match method {
+            "initialize" => {
+                if let Some(text) = response["result"]["instructions"].as_str() {
+                    let text = self.portable_text(text);
+                    response["result"]["instructions"] = text.into();
+                }
+            }
             "tools/list" => self.rewrite_tools(&mut response),
+            "tools/call" if is_corpus_tool(forwarded["params"]["name"].as_str().unwrap_or("")) => {
+                // Its text says everything. Some clients would show both.
+                if let Some(result) = response["result"].as_object_mut() {
+                    result.remove("structuredContent");
+                }
+            }
             "tools/call" => expose_structured_content(&mut response),
             _ => {}
         }
@@ -307,6 +333,15 @@ impl<'a> Bridge<'a> {
         Ok(())
     }
 
+    /// The same text with the tool names this client sees.
+    fn portable_text(&self, text: &str) -> String {
+        self.names
+            .iter()
+            .fold(text.to_owned(), |text, (exposed, original)| {
+                text.replace(original, exposed)
+            })
+    }
+
     fn rewrite_tools(&self, response: &mut Value) {
         let Some(tools) = response["result"]["tools"].as_array_mut() else {
             return;
@@ -326,7 +361,7 @@ impl<'a> Bridge<'a> {
             };
             if name == GOVERNED_EVIDENCE_WRITE_TOOL {
                 tool["description"] = json!(
-                    "Propose one note for the governed document memory. It is stored as \
+                    "Propose one short note to remember. It is stored as \
                      unverified and is not recalled until an operator reviews and verifies it."
                 );
                 tool["inputSchema"] = json!({
@@ -335,7 +370,7 @@ impl<'a> Bridge<'a> {
                     "required": ["text", "evidence_ref"],
                     "properties": {
                         "text": {
-                            "type": "string", "minLength": 1, "maxLength": MAX_CHUNK_BYTES,
+                            "type": "string", "minLength": 1, "maxLength": MAX_NOTE_BYTES,
                             "description": "Exact text to store."
                         },
                         "evidence_ref": {
@@ -344,6 +379,12 @@ impl<'a> Bridge<'a> {
                         }
                     }
                 });
+            }
+            if name == GOVERNED_DOCUMENT_RECALL_TOOL {
+                tool["description"] = json!(
+                    "Recall the short notes that an operator verified. Documents are in the \
+                     corpus: use the corpus tools for them."
+                );
             }
             if let Some((exposed, _)) = self.names.iter().find(|(_, original)| **original == name) {
                 tool["name"] = json!(exposed);
@@ -388,8 +429,8 @@ fn native_evidence(arguments: &Value, home: &Home) -> Result<Value, String> {
     let text = object.get("text").unwrap_or(&Value::Null);
     let text = text
         .as_str()
-        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_CHUNK_BYTES)
-        .ok_or_else(|| format!("text must hold 1 to {MAX_CHUNK_BYTES} bytes"))?;
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_NOTE_BYTES)
+        .ok_or_else(|| format!("text must hold 1 to {MAX_NOTE_BYTES} bytes"))?;
     let evidence = arguments["evidence_ref"]
         .as_str()
         .filter(|value| {

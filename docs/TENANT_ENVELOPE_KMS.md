@@ -33,6 +33,12 @@ reading its reconstructed memory during a KMS outage; new storage operations and
 recovery requiring KMS fail. Revoking serving access remains an admission/session
 operation in addition to key retirement.
 
+## Local key file
+
+`local::Keyring` wraps the data keys with keys held in a file that only its owner can
+read, for an installation without a KMS. It is what `ccos-enterprise init` creates.
+Rotation adds a key; earlier ones remain until they are explicitly forgotten.
+
 ## Vault Transit connector
 
 `VaultTransitKms` implements explicit-version encrypt/decrypt against provisioned

@@ -18,6 +18,12 @@ Non-goals (explicit):
   [RAG comparative campaign](RAG_COMPARATIVE_CAMPAIGN.md)).
 * No latency, throughput or retrieval-quality SLO is stated here.
 
+> The installed product also serves a document corpus of any size to the connected
+> model (`memory.corpus.*` tools) and to any OpenAI-compatible model (`ask`). See
+> [More text than a model can read](DEPLOYMENT.md#more-text-than-a-model-can-read),
+> with its measurements. The statements above hold: the attention window of the
+> model does not change.
+
 ## Agent loop
 
 ```

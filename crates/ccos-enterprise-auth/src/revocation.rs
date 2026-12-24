@@ -18,7 +18,7 @@
 //! would otherwise be admitted; admitting is a denial of the property the
 //! structure exists to provide. The first is recoverable and visible.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -396,14 +396,22 @@ impl Revocations {
 /// as replay protection and leaving somebody to assume more.
 #[derive(Debug)]
 pub struct ReplayGuard {
-    seen: Mutex<BTreeMap<String, u64>>,
+    seen: Mutex<Seen>,
     capacity: usize,
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    tokens: BTreeSet<String>,
+    /// The same identifiers by expiry, so that dropping the expired ones does
+    /// not read the others on every admission.
+    by_expiry: BTreeSet<(u64, String)>,
 }
 
 impl Default for ReplayGuard {
     fn default() -> Self {
         Self {
-            seen: Mutex::new(BTreeMap::new()),
+            seen: Mutex::new(Seen::default()),
             capacity: MAX_REPLAY_ENTRIES,
         }
     }
@@ -434,24 +442,30 @@ impl ReplayGuard {
     /// would admit the replay it exists to refuse.
     pub fn witness(&self, jti: &str, expires_at: u64, now: u64) -> Result<(), AuthError> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.retain(|_, exp| *exp >= now);
-        if seen.contains_key(jti) {
+        while seen.by_expiry.first().is_some_and(|(exp, _)| *exp < now) {
+            if let Some((_, expired)) = seen.by_expiry.pop_first() {
+                seen.tokens.remove(&expired);
+            }
+        }
+        if seen.tokens.contains(jti) {
             return Err(AuthError::Replayed);
         }
-        if seen.len() >= self.capacity {
+        if seen.tokens.len() >= self.capacity {
             // Refusing, not evicting. An evicting guard stops suppressing
             // replays precisely when it is full, which is precisely when
             // somebody may be filling it.
             return Err(AuthError::ReplayCapacity);
         }
-        seen.insert(jti.to_string(), expires_at);
+        seen.tokens.insert(jti.to_string());
+        seen.by_expiry.insert((expires_at, jti.to_string()));
         Ok(())
     }
 
     /// How many unexpired token ids are remembered. Pruning is lazy, so this
     /// reflects the last [`witness`](Self::witness) call rather than `now`.
     pub fn len(&self) -> usize {
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.tokens.len()
     }
 
     /// Whether nothing is remembered.

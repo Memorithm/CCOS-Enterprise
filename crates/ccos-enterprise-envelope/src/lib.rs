@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub mod local;
 pub mod vault;
 
 const VERSION: u32 = 1;
@@ -297,6 +298,58 @@ impl EnvelopeCipher {
     pub fn uses_active_key(&self, bytes: &[u8], limit: usize) -> Result<bool, EnvelopeError> {
         Ok(self.parse(bytes, limit)?.key_id == self.active_key)
     }
+}
+
+/// Load a cipher from an operator's file: a [`local::Keyring`] that no other
+/// user can read, or a [`vault`] Transit configuration.
+pub fn from_config_file(
+    tenant: TenantId,
+    path: &std::path::Path,
+) -> Result<Arc<EnvelopeCipher>, EnvelopeError> {
+    let bytes = bounded_file(path, MAX_HEADER)?;
+    if !local::Keyring::recognizes(&bytes) {
+        return vault::from_config_file(tenant, path);
+    }
+    require_private(path)?;
+    let keyring = local::Keyring::decode(&bytes)?;
+    if *keyring.tenant() != tenant {
+        return Err(EnvelopeError::Configuration);
+    }
+    keyring.into_cipher().map(Arc::new)
+}
+
+fn bounded_file(path: &std::path::Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| EnvelopeError::Configuration)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(EnvelopeError::Configuration);
+    }
+    let file = std::fs::File::open(path).map_err(|_| EnvelopeError::Configuration)?;
+    // Sized up front, so that growing the buffer leaves no copy of a secret.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit + 1));
+    file.take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| EnvelopeError::Configuration)?;
+    if bytes.len() > limit {
+        return Err(EnvelopeError::Limit);
+    }
+    Ok(bytes)
+}
+
+/// Refuse a secret file that its group or other users can access.
+fn require_private(path: &std::path::Path) -> Result<(), EnvelopeError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(path)
+            .map_err(|_| EnvelopeError::Configuration)?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(EnvelopeError::Configuration);
+        }
+    }
+    Ok(())
 }
 
 fn valid_key_id(value: &str) -> bool {

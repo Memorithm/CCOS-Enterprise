@@ -401,6 +401,133 @@ fn published_generation_with_started_marker_fails_closed_on_restart() {
     );
 }
 
+fn recover(state: &Path, provider: &Path, token: &str, public: &[u8; 32]) -> Output {
+    command(state, provider, token, public)
+        .env("CCOS_ENTERPRISE_CRASH_RECOVERY", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn interrupted_write(state: &Path, base_generation: u64, asset: &str) {
+    write_effect_fixture(state, "started", None);
+    let mut effect: Value =
+        serde_json::from_slice(&std::fs::read(effect_path(state)).unwrap()).unwrap();
+    effect.as_object_mut().unwrap().remove("output_sha256");
+    effect["governed_base_generation"] = json!(base_generation);
+    effect["governed_asset_id"] = json!(asset);
+    std::fs::write(effect_path(state), effect.to_string()).unwrap();
+}
+
+#[test]
+fn opt_in_recovery_decides_an_interrupted_write_from_the_published_generation() {
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let state = root.0.join("server");
+    drop(
+        ProviderGenerationStore::initialize(&provider, authority(), config(), &records()).unwrap(),
+    );
+    let (token, public) = token();
+    bootstrap_state(&state, &provider, &token, &public);
+    let settled = || -> Value {
+        serde_json::from_slice(&std::fs::read(effect_path(&state)).unwrap()).unwrap()
+    };
+    let last_event = || -> Value {
+        let log = std::fs::read_to_string(state.join(".enterprise/recovery.jsonl")).unwrap();
+        serde_json::from_str(log.lines().last().unwrap()).unwrap()
+    };
+
+    // Published before the interruption: the request succeeded.
+    let receipt = advance_offline(&provider, "published");
+    interrupted_write(&state, 0, "published");
+    let output = recover(&state, &provider, &token, &public);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(settled()["state"], "settled");
+    assert_eq!(settled()["governed_generation"], 1);
+    assert_eq!(
+        settled()["governed_image_sha256"],
+        digest_hex(receipt.image_digest)
+    );
+    assert_eq!(last_event()["detail"]["outcome"], "applied");
+
+    // Interrupted before publication: the request failed, and its files go.
+    let artifact = |generation: u64| {
+        provider.join(format!(
+            "provider-generations/generation-{generation:020}.json"
+        ))
+    };
+    std::fs::copy(artifact(1), artifact(2)).unwrap();
+    interrupted_write(&state, 1, "lost");
+    let output = recover(&state, &provider, &token, &public);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(settled()["state"], "settled");
+    assert_eq!(settled()["governed_generation"], Value::Null);
+    assert_eq!(last_event()["detail"]["outcome"], "not_applied");
+    assert!(artifact(1).exists() && !artifact(2).exists());
+
+    // Neither the asset nor the generation that the request names is there.
+    interrupted_write(&state, 0, "never-written");
+    let output = recover(&state, &provider, &token, &public);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not hold the result"));
+    interrupted_write(&state, 1, "lost");
+    assert!(recover(&state, &provider, &token, &public).status.success());
+
+    // The deployment serves again, without the option too.
+    let mut server = ServerProcess::spawn(&state, &provider, &token, &public);
+    let written = server.request(write_call(1, "after", "attempt-after", "after"));
+    assert_eq!(
+        written["result"]["structuredContent"]["generation"], 2,
+        "{written}"
+    );
+    let replayed = server.request(write_call(2, "offline-write", "attempt-again", "published"));
+    assert_eq!(
+        replayed["result"]["structuredContent"]["replayed"], true,
+        "{replayed}"
+    );
+    server.stop();
+}
+
+#[test]
+fn opt_in_recovery_drops_a_journal_line_cut_by_the_interruption() {
+    use std::io::Write as _;
+
+    let root = Directory::new();
+    let provider = root.0.join("provider");
+    let state = root.0.join("server");
+    drop(
+        ProviderGenerationStore::initialize(&provider, authority(), config(), &records()).unwrap(),
+    );
+    let (token, public) = token();
+    let mut server = ServerProcess::spawn(&state, &provider, &token, &public);
+    server.request(context_call(1, "first", "attempt-first"));
+    server.stop();
+    let journal = state.join(".enterprise/audit.jsonl");
+    let complete = std::fs::read(&journal).unwrap();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap()
+        .write_all(br#"{"ordinal":99,"at":"#)
+        .unwrap();
+
+    let refused = startup(&state, &provider, &token, &public);
+    assert!(!refused.status.success());
+    let output = recover(&state, &provider, &token, &public);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(std::fs::read(&journal).unwrap(), complete);
+    let mut server = ServerProcess::spawn(&state, &provider, &token, &public);
+    let replayed = server.request(context_call(2, "first", "attempt-first-again"));
+    assert_eq!(
+        replayed["result"]["structuredContent"]["replayed"], true,
+        "{replayed}"
+    );
+    server.stop();
+}
+
 #[test]
 fn succeeded_receipt_is_verified_then_settled_without_reexecuting_generation() {
     let root = Directory::new();

@@ -137,6 +137,9 @@ impl ProviderGenerationStore {
         };
         let path = self.root.join(ROTATION_INTENT);
         reject_existing(&path)?;
+        // A partial artifact cannot be rewrapped: once the intent below is
+        // durable, it would make every later open fail.
+        self.discard_interrupted_writes()?;
         let bytes = serde_json::to_vec(&intent).map_err(ProviderGenerationError::Json)?;
         let encoded = encode_artifact(&self.root, Some(cipher), &path, &bytes, MAX_SELECTOR_BYTES)?;
         atomic_raw(&path, &encoded)?;
@@ -239,7 +242,7 @@ pub(super) fn resume_rotation(
     sync_directory(root)
 }
 
-fn temporary_name(name: &str) -> bool {
+pub(super) fn temporary_name(name: &str) -> bool {
     [
         ".envelope-",
         ".provider-current-",

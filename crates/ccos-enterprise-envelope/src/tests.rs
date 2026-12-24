@@ -147,3 +147,22 @@ fn rotation_preserves_ciphertext_and_supports_old_key_retirement() {
     );
     assert_eq!(new.rewrap("artifact", &rotated, 1024).unwrap(), rotated);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_key_file_must_be_private_and_belong_to_the_tenant() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tenant = |name: &str| TenantId::validated(name).unwrap();
+    let path = std::env::temp_dir().join(format!("ccos-keyring-{}.json", std::process::id()));
+    let keyring = local::Keyring::generate(tenant("acme")).unwrap();
+    std::fs::write(&path, &*keyring.encode().unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(from_config_file(tenant("acme"), &path).is_err());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let cipher = from_config_file(tenant("acme"), &path).unwrap();
+    assert_eq!(cipher.active_key(), keyring.active());
+    assert!(from_config_file(tenant("other"), &path).is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(from_config_file(tenant("acme"), &path).is_err());
+}

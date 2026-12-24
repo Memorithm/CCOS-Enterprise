@@ -2324,7 +2324,9 @@ fn a_failed_save_never_discloses_a_token_and_never_corrupts_the_file() {
         .expect("readdir")
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "vault.json")
+        // The empty lock file is permanent: removing it would let two writers
+        // hold two different locks.
+        .filter(|n| n != "vault.json" && n != "vault.json.lock")
         .collect();
     assert!(
         leftovers.is_empty(),

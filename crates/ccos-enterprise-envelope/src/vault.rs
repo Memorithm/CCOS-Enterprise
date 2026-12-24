@@ -258,17 +258,7 @@ pub fn from_config_file(
     if !config.token_file.is_absolute() {
         return Err(EnvelopeError::Configuration);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::symlink_metadata(&config.token_file)
-            .map_err(|_| EnvelopeError::Configuration)?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
-            return Err(EnvelopeError::Configuration);
-        }
-    }
+    require_private(&config.token_file)?;
     let token_bytes = bounded_file(&config.token_file, 8192)?;
     let token = Zeroizing::new(
         std::str::from_utf8(&token_bytes)
@@ -302,22 +292,6 @@ pub fn from_config_file(
         read_keys,
         kms,
     )?))
-}
-
-fn bounded_file(path: &std::path::Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|_| EnvelopeError::Configuration)?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(EnvelopeError::Configuration);
-    }
-    let file = std::fs::File::open(path).map_err(|_| EnvelopeError::Configuration)?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| EnvelopeError::Configuration)?;
-    if bytes.len() > limit {
-        return Err(EnvelopeError::Limit);
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]

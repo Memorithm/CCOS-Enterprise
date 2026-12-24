@@ -168,6 +168,14 @@ fn load_or_new(path: &Path, create: bool) -> Vault {
     }
 }
 
+/// Hold the vault for a change: a claim served meanwhile waits for it.
+fn lock_or_die(path: &Path) -> std::fs::File {
+    Vault::lock(path).unwrap_or_else(|e| {
+        eprintln!("error: cannot lock vault {}: {e}", path.display());
+        std::process::exit(1)
+    })
+}
+
 fn save_or_die(vault: &Vault, path: &Path) {
     if let Err(e) = vault.save(path) {
         eprintln!("error: cannot save vault {}: {e}", path.display());
@@ -208,6 +216,7 @@ fn cmd_new(vault_path: &Path, args: &[String]) {
         usage("--days 0 would mint a seat that expires at the instant of claim");
     }
 
+    let _lock = lock_or_die(vault_path);
     let mut vault = load_or_new(vault_path, true);
     let entropy: [u8; 16] = rand::random();
     let code = ccos_enterprise_governance::claim::code_from_entropy(&entropy);
@@ -284,6 +293,7 @@ fn cmd_flip(vault_path: &Path, code_or_key: Option<&String>, flip: Flip) {
     let Some(input) = code_or_key else {
         usage("expected a claim CODE or its 64-hex vault key");
     };
+    let _lock = lock_or_die(vault_path);
     let mut vault = load_or_new(vault_path, false);
     // Accept the code itself (canonicalized, hashed, then keyed), the vault
     // key straight out of `list`/`new`, or — for continuity with pre-v2
@@ -333,6 +343,7 @@ fn cmd_flip(vault_path: &Path, code_or_key: Option<&String>, flip: Flip) {
 /// v2 keys derive deterministically from v1 keys, and an already-v2 vault is
 /// left untouched.
 fn cmd_migrate(vault_path: &Path) {
+    let _lock = lock_or_die(vault_path);
     let vault = match Vault::load_any_schema(vault_path) {
         Ok(v) => v,
         Err(e) => {

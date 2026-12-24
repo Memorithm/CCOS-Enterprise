@@ -11,11 +11,14 @@ on:
       - .github/workflows/package.yml
       - Cargo.lock
       - Dockerfile
-      - crates/ccos-enterprise-backup/**
+      - crates/ccos-enterprise-corpus/**
+      - crates/ccos-enterprise-envelope/**
+      - crates/ccos-enterprise-execution/**
       - crates/ccos-enterprise-mcp/**
       - crates/ccos-enterprise-octasoma/**
       - scripts/package-release.sh
       - scripts/smoke-installed.sh
+      - scripts/test-interruptions.py
       - scripts/third-party-notices.py
 
 permissions:
@@ -41,6 +44,13 @@ jobs:
           mkdir "$RUNNER_TEMP/installed"
           tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/installed"
           scripts/smoke-installed.sh "$RUNNER_TEMP/installed/bin/ccos-enterprise"
+      - name: Interrupt every operation at every write
+        run: |
+          sudo apt-get install --yes --no-install-recommends strace
+          bin="$RUNNER_TEMP/installed/bin"
+          scripts/test-interruptions.py "$bin"
+          scripts/test-interruptions.py "$bin" --full
+          sudo scripts/test-interruptions.py "$bin" --power
       - uses: actions/upload-artifact@v4
         with:
           name: ccos-enterprise-archive
@@ -60,4 +70,6 @@ jobs:
           mkdir -m 0777 "$RUNNER_TEMP/smoke"
           WORK="$RUNNER_TEMP/smoke" VIEW=/smoke scripts/smoke-installed.sh \
             docker run --rm -i --init --network none \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -e CCOS_ENTERPRISE_KEY_FILE=/smoke/key.json \
             -v "$RUNNER_TEMP/smoke:/smoke" ccos-enterprise

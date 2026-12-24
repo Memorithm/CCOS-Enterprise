@@ -307,6 +307,41 @@ pub struct Store {
     _lock: File,
 }
 
+/// Bytes of interrupted appends removed by [`Store::open_recovering`].
+///
+/// An append is acknowledged only after its newline is synchronized, so these
+/// bytes belong to a decision or rule change that no caller was ever told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TailRepair {
+    pub audit_bytes: usize,
+    pub governance_bytes: usize,
+}
+
+impl TailRepair {
+    /// Whether anything had to be removed.
+    pub fn is_empty(&self) -> bool {
+        self.audit_bytes == 0 && self.governance_bytes == 0
+    }
+}
+
+/// Remove `torn` unterminated bytes from the end of an append-only journal.
+fn truncate_torn_tail(path: &Path, torn: usize) -> Result<(), StoreError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io(path))?;
+    let length = file.metadata().map_err(io(path))?.len();
+    let committed = length
+        .checked_sub(torn as u64)
+        .ok_or_else(|| StoreError::JournalCorrupt {
+            path: path.to_path_buf(),
+            line: 0,
+            detail: "the journal shrank while its interrupted append was measured".into(),
+        })?;
+    file.set_len(committed).map_err(io(path))?;
+    file.sync_all().map_err(io(path))
+}
+
 /// Make a newly created directory entry durable.
 ///
 /// Appending data with `sync_data` makes the *bytes* durable but not the
@@ -344,8 +379,26 @@ impl Store {
     /// released when the descriptor closes — including when the process dies,
     /// however it dies — so there is no such thing as a stale one. The file
     /// itself is never read or written; only the lock on it means anything.
+    ///
+    /// A journal that ends with an interrupted append still opens, so that it
+    /// can be inspected, but the store refuses to write to it: a new record
+    /// would be glued to the torn bytes and make the whole journal unreadable.
+    /// Use [`Store::open_recovering`] to remove them.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let root = root.as_ref().to_path_buf();
+        Self::open_inner(root.as_ref(), false).map(|(store, _)| store)
+    }
+
+    /// Open like [`Store::open`], after removing the unterminated last line that
+    /// a power cut or a killed process may leave in the audit and governance
+    /// journals. Every complete line is kept, and any other damage is refused
+    /// exactly as by `open`. The revocation journal is never repaired here:
+    /// whether a revocation took effect is a decision for the operator.
+    pub fn open_recovering(root: impl AsRef<Path>) -> Result<(Self, TailRepair), StoreError> {
+        Self::open_inner(root.as_ref(), true)
+    }
+
+    fn open_inner(root: &Path, recover: bool) -> Result<(Self, TailRepair), StoreError> {
+        let root = root.to_path_buf();
         std::fs::create_dir_all(&root).map_err(io(&root))?;
 
         // Take the lock BEFORE reading the journal: the sequence this store
@@ -368,10 +421,13 @@ impl Store {
         })?;
 
         let journal_path = root.join(JOURNAL_FILE);
-        let next_sequence = match read_audit_history(&root)? {
-            Some((records, _)) => records.last().map(|r| r.sequence + 1).unwrap_or(0),
-            None => 0,
+        let (next_sequence, audit_bytes) = match read_audit_history(&root)? {
+            Some((records, torn)) => (records.last().map(|r| r.sequence + 1).unwrap_or(0), torn),
+            None => (0, 0),
         };
+        if recover && audit_bytes != 0 {
+            truncate_torn_tail(&journal_path, audit_bytes)?;
+        }
         let journal_existed = journal_path.exists();
         let file = OpenOptions::new()
             .create(true)
@@ -380,10 +436,13 @@ impl Store {
             .map_err(io(&journal_path))?;
 
         let governance_path = root.join(GOVERNANCE_FILE);
-        let next_ordinal = match read_governance(&governance_path)? {
-            Some((records, _)) => records.last().map(|r| r.ordinal + 1).unwrap_or(0),
-            None => 0,
+        let (next_ordinal, governance_bytes) = match read_governance(&governance_path)? {
+            Some((records, torn)) => (records.last().map(|r| r.ordinal + 1).unwrap_or(0), torn),
+            None => (0, 0),
         };
+        if recover && governance_bytes != 0 {
+            truncate_torn_tail(&governance_path, governance_bytes)?;
+        }
         let governance_existed = governance_path.exists();
         let governance_file = OpenOptions::new()
             .create(true)
@@ -418,7 +477,17 @@ impl Store {
             sync_directory(&root)?;
         }
 
-        Ok(Self {
+        let repair = TailRepair {
+            audit_bytes,
+            governance_bytes,
+        };
+        let poisoned = (!recover && !repair.is_empty()).then(|| {
+            format!(
+                "an interrupted append left {} unterminated bytes; reopen with recovery",
+                audit_bytes + governance_bytes
+            )
+        });
+        let store = Self {
             root,
             journal: BufWriter::new(file),
             governance: BufWriter::new(governance_file),
@@ -426,9 +495,10 @@ impl Store {
             next_revocation_sequence,
             next_ordinal,
             next_sequence,
-            poisoned: None,
+            poisoned,
             _lock: lock,
-        })
+        };
+        Ok((store, repair))
     }
 
     /// The directory this store lives in.
@@ -1760,6 +1830,74 @@ mod tests {
         assert_eq!(restored.spent("acme"), Some(30));
         // The store resumes at the next sequence, not at the torn one.
         assert_eq!(store.next_sequence(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bytes a cut can leave are any proper prefix of the appended line.
+    #[test]
+    fn every_interrupted_append_is_recovered_and_the_journal_keeps_working() {
+        let dir = scratch("interrupted");
+        let mut d = two_tenant_deployment();
+        let mut store = Store::open(&dir).expect("open");
+        store.save_snapshot(&d.snapshot()).expect("snapshot");
+        run(&mut d, &mut store, &[("acme", "r-1", 10)]);
+        drop(store);
+        let journal = dir.join(JOURNAL_FILE);
+        let one = std::fs::read(&journal).expect("read").len();
+        let mut store = Store::open(&dir).expect("reopen");
+        run(&mut d, &mut store, &[("acme", "r-2", 20)]);
+        drop(store);
+        let both = std::fs::read(&journal).expect("read");
+
+        for cut in one + 1..both.len() {
+            std::fs::write(&journal, &both[..cut]).expect("write");
+            let torn = cut - one;
+
+            // The ordinary open never appends behind the torn bytes.
+            let mut plain = Store::open(&dir).expect("plain open");
+            let record = plain.load().expect("load").expect("store").journal[0].clone();
+            let next = AuditRecord {
+                sequence: 1,
+                ..record
+            };
+            assert!(matches!(
+                plain.append(std::slice::from_ref(&next)),
+                Err(StoreError::Poisoned { .. })
+            ));
+            drop(plain);
+            assert_eq!(std::fs::read(&journal).expect("read").len(), cut);
+
+            let (mut store, repair) = Store::open_recovering(&dir).expect("recover");
+            assert_eq!(repair.audit_bytes, torn);
+            assert_eq!(std::fs::read(&journal).expect("read"), both[..one]);
+            store.append(&[next]).expect("append after recovery");
+            drop(store);
+            let (store, repair) = Store::open_recovering(&dir).expect("clean reopen");
+            assert!(repair.is_empty());
+            assert_eq!(store.next_sequence(), 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_does_not_forgive_damage_before_the_end() {
+        let dir = scratch("interrupted-damage");
+        let mut d = two_tenant_deployment();
+        let mut store = Store::open(&dir).expect("open");
+        store.save_snapshot(&d.snapshot()).expect("snapshot");
+        run(
+            &mut d,
+            &mut store,
+            &[("acme", "r-1", 10), ("acme", "r-2", 20)],
+        );
+        drop(store);
+        let journal = dir.join(JOURNAL_FILE);
+        let mut bytes = std::fs::read(&journal).expect("read");
+        bytes[2] ^= 0x20;
+        bytes.extend_from_slice(b"{\"sequence\":2");
+        std::fs::write(&journal, &bytes).expect("write");
+        assert!(Store::open_recovering(&dir).is_err());
+        assert_eq!(std::fs::read(&journal).expect("read"), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

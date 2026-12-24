@@ -8,6 +8,7 @@ members = [
     # ── CCOS Enterprise ──────────────────────────────────────────────────
     "crates/ccos-enterprise-auth",
     "crates/ccos-enterprise-envelope",
+    "crates/ccos-enterprise-corpus",
     "crates/ccos-enterprise-rbac",
     "crates/ccos-enterprise-tenancy",
     "crates/ccos-enterprise-memory",

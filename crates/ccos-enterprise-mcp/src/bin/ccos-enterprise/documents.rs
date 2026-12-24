@@ -1,147 +1,171 @@
-//! Offline document administration: import, review, verify and purge.
+//! The document corpus: import, review, removal and reading by the operator.
 //!
-//! Imports cross the same admission gates as a served write: the configured
-//! principal is authenticated, and every batch is admitted, charged to the
-//! token budget and appended to the durable audit before the store changes.
-//! Verification and purge have no served permission in this deployment. They
-//! are operator decisions, protected by access to the home and recorded in the
-//! operator journal.
+//! These commands may run while an MCP client is connected; it sees each change
+//! at its next call. A document is served to a model only once an operator has
+//! verified it. Every change is recorded in the operator journal before it is
+//! made, by numbers and digests rather than by document names.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Stdio};
 
-use ccos_enterprise_auth::AuthenticatedActor;
-use ccos_enterprise_gateway::GatewayRequest;
-use ccos_enterprise_mcp::GOVERNED_EVIDENCE_WRITE_TOOL;
-use ccos_enterprise_memory::{
-    MemoryAssetId, MemoryAssetState, MemoryEvidenceRef, MemoryValidationState,
+use ccos_enterprise_corpus::{
+    Content, Corpus, Cursor, ImportOptions, Input, Review, SearchRequest, Selection, SourceInfo,
 };
-use ccos_enterprise_provider_adapter::accepted_write::{AcceptedEvidenceWrite, MAX_EVIDENCE_BATCH};
-use ccos_enterprise_provider_adapter::generation::ProviderGenerationStore;
-use ccos_enterprise_provider_adapter::operator_review::OperatorRecord;
-use ccos_enterprise_runtime::{Call, Deployment, Outcome};
-use ccos_enterprise_store::Store;
+use serde::Deserialize;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use crate::args::Args;
-use crate::home::{hex, now, Home};
-use crate::identity::{authenticate, random_hex};
+use crate::home::{hex, now, printable, Home};
 
-/// Dimension of the vectors stored with each document. Text recall ranks the
-/// text itself; these vectors only satisfy the store's vector contract.
-pub const EMBEDDING_DIMENSION: usize = 64;
-/// Longest stored passage. Longer files are split at paragraph boundaries.
-pub const MAX_CHUNK_BYTES: usize = 4000;
-/// Bound shared by all stored documents of one home, enforced by the store.
-pub const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-const TEXT_EXTENSIONS: &[&str] = &["txt", "md", "markdown", "rst", "adoc", "csv"];
-const GOVERNANCE_DIR: &str = ".enterprise";
-const MAX_DEPTH: usize = 32;
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "rst", "adoc", "org", "tex", "csv", "tsv", "json", "xml", "yaml",
+    "yml", "html", "htm", "log", "srt", "vtt",
+];
+const MAX_DEPTH: usize = 64;
+/// Text one conversion may produce.
+const MAX_CONVERTED: u64 = 256 * 1024 * 1024;
+const PAGE: usize = 1000;
+const READ_BYTES: usize = 1024 * 1024;
 
 pub fn run(mut raw: Vec<String>) -> Result<(), String> {
     if raw.is_empty() {
-        return Err("documents needs an action: import, list, show, verify or purge".into());
+        return Err(
+            "documents needs an action: import, list, show, search, verify or purge".into(),
+        );
     }
     match raw.remove(0).as_str() {
         "import" => import(&Args::parse(
             raw,
-            &["home", "reason"],
-            &["verify", "replace"],
+            &["home", "reason", "ext", "converter"],
+            &["verify", "jsonl"],
         )?),
-        "list" => list(&Args::parse(raw, &["home"], &["pending", "json"])?),
+        "list" => list(&Args::parse(raw, &["home", "name"], &["pending", "json"])?),
         "show" => show(&Args::parse(raw, &["home"], &[])?),
+        "search" => search(&Args::parse(raw, &["home", "limit"], &[])?),
         "verify" => verify(&Args::parse(
             raw,
-            &["home", "source", "reason"],
+            &["home", "name", "reason"],
             &["all-pending"],
         )?),
-        "purge" => purge(&Args::parse(raw, &["home", "source"], &["yes"])?),
+        "purge" => purge(&Args::parse(raw, &["home", "name"], &["yes"])?),
         other => Err(format!("unknown documents action {other:?}")),
     }
 }
 
-/// Deterministic hashed bag of words, normalised to unit length.
-pub fn embed(text: &str) -> Vec<f32> {
-    let mut vector = vec![0f32; EMBEDDING_DIMENSION];
-    for word in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-    {
-        let digest = Sha256::digest(word.to_lowercase().as_bytes());
-        let slot = usize::from(digest[0]) % EMBEDDING_DIMENSION;
-        vector[slot] += if digest[1] & 1 == 0 { 1.0 } else { -1.0 };
-    }
-    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        vector.iter_mut().for_each(|value| *value /= norm);
-    } else {
-        vector[0] = 1.0;
-    }
-    vector
+/// How files become text.
+struct Formats {
+    /// Extensions read as they are.
+    text: BTreeSet<String>,
+    /// Extension to command; `{}` stands for the file.
+    converters: BTreeMap<String, Vec<String>>,
 }
 
-/// Split at blank lines, then lines, then characters, to pieces of bounded size.
-/// Joining the pieces gives back the exact text.
-fn split(text: &str) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    let mut rest = text;
-    while rest.len() > MAX_CHUNK_BYTES {
-        let mut limit = MAX_CHUNK_BYTES;
-        while !rest.is_char_boundary(limit) {
-            limit -= 1;
+impl Formats {
+    fn new(args: &Args) -> Result<Self, String> {
+        let mut text: BTreeSet<String> = TEXT_EXTENSIONS.iter().map(|e| e.to_string()).collect();
+        for extension in args.get("ext").into_iter().flat_map(|list| list.split(',')) {
+            text.insert(extension.trim_start_matches('.').to_ascii_lowercase());
         }
-        let window = &rest[..limit];
-        let cut = ["\n\n", "\n", " "]
-            .iter()
-            .find_map(|mark| window.rfind(mark).map(|at| at + mark.len()))
-            .unwrap_or(limit);
-        let (piece, tail) = rest.split_at(cut);
-        pieces.push(piece);
-        rest = tail;
+        let mut converters = BTreeMap::new();
+        for rule in args.all("converter") {
+            let (extension, command) = rule
+                .split_once('=')
+                .ok_or("--converter needs EXTENSION=COMMAND, with {} for the file")?;
+            let command: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            if extension.is_empty() || command.len() < 2 || !command.iter().any(|part| part == "{}")
+            {
+                return Err("--converter needs EXTENSION=COMMAND, with {} for the file".into());
+            }
+            converters.insert(extension.to_ascii_lowercase(), command);
+        }
+        Ok(Self { text, converters })
     }
-    pieces.push(rest);
-    pieces.retain(|piece| !piece.trim().is_empty());
-    pieces
+
+    fn extension(path: &Path) -> String {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+
+    fn accepts(&self, path: &Path) -> bool {
+        let extension = Self::extension(path);
+        self.text.contains(&extension) || self.converters.contains_key(&extension)
+    }
+
+    fn input(&self, name: String, path: PathBuf) -> Input {
+        let Some(command) = self.converters.get(&Self::extension(&path)) else {
+            return Input::file(name, path);
+        };
+        let content = convert(command, &path).map_or_else(Content::Refused, Content::Text);
+        Input { name, content }
+    }
 }
 
-struct Passage {
-    id: MemoryAssetId,
-    evidence: MemoryEvidenceRef,
-    text: String,
-}
-
-/// Text files named by the operator. Directories contribute known text formats.
-fn collect(paths: &[String]) -> Result<BTreeMap<String, PathBuf>, String> {
-    let mut files = BTreeMap::new();
-    let mut add = |name: String, path: PathBuf| match files.insert(name.clone(), path) {
-        None => Ok(()),
-        Some(first) => Err(format!(
-            "two files would both be stored as {name:?} (one is {}); import a common parent \
-             directory instead",
-            first.display()
-        )),
+/// Run a converter without a shell and read the text it writes. The result is
+/// kept in memory: a temporary file would hold the text in clear.
+fn convert(command: &[String], path: &Path) -> Result<String, String> {
+    let mut process = Command::new(&command[0]);
+    for part in &command[1..] {
+        if part == "{}" {
+            process.arg(path);
+        } else {
+            process.arg(part);
+        }
+    }
+    let mut child = process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot run {}: {error}", command[0]))?;
+    let mut bytes = Vec::new();
+    let read = match child.stdout.take() {
+        Some(output) => output.take(MAX_CONVERTED + 1).read_to_end(&mut bytes),
+        None => return Err(format!("{} has no output", command[0])),
     };
+    // The pipe is closed: a converter that still writes stops here.
+    let status = child.wait().map_err(|error| error.to_string())?;
+    read.map_err(|error| format!("cannot read from {}: {error}", command[0]))?;
+    if bytes.len() as u64 > MAX_CONVERTED {
+        return Err("the converted text is too long".into());
+    }
+    if !status.success() {
+        return Err(format!("{} ended with {status}", command[0]));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{} did not write UTF-8 text", command[0]))
+}
+
+/// Files named by the operator. Directories contribute the accepted formats.
+fn collect(paths: &[String], formats: &Formats) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut files = BTreeMap::new();
     for path in paths {
         let path = Path::new(path);
         let metadata = fs::metadata(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let mut found = Vec::new();
         if metadata.is_dir() {
-            let mut found = Vec::new();
-            walk(path, path, 0, &mut found)?;
-            for (name, file) in found {
-                add(name, file)?;
-            }
+            walk(path, path, 0, formats, &mut found)?;
         } else {
-            add(name_of(path.file_name().map(Path::new), path)?, path.into())?;
+            found.push((name_of(path.file_name().map(Path::new), path)?, path.into()));
+        }
+        for (name, file) in found {
+            if let Some(first) = files.insert(name.clone(), file) {
+                return Err(format!(
+                    "two files would both be stored as {name:?} (one is {}); import a common \
+                     parent directory instead",
+                    first.display()
+                ));
+            }
         }
     }
     if files.is_empty() {
         return Err(format!(
-            "no text file found (directories are searched for .{})",
-            TEXT_EXTENSIONS.join(", .")
+            "no document found (directories are searched for .{}; add others with --ext or \
+             --converter)",
+            formats.text.iter().cloned().collect::<Vec<_>>().join(", .")
         ));
     }
     Ok(files)
@@ -150,20 +174,15 @@ fn collect(paths: &[String]) -> Result<BTreeMap<String, PathBuf>, String> {
 fn name_of(relative: Option<&Path>, path: &Path) -> Result<String, String> {
     relative
         .and_then(Path::to_str)
-        .filter(|name| name.len() <= 1024 && !name.chars().any(|c| c.is_control() || c == '#'))
         .map(str::to_owned)
-        .ok_or_else(|| {
-            format!(
-                "{} has a name that cannot be recorded as a source",
-                path.display()
-            )
-        })
+        .ok_or_else(|| format!("{} has a name that is not UTF-8", path.display()))
 }
 
 fn walk(
     root: &Path,
     directory: &Path,
     depth: usize,
+    formats: &Formats,
     found: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH {
@@ -179,166 +198,44 @@ fn walk(
             continue;
         }
         if kind.is_dir() {
-            walk(root, &path, depth + 1, found)?;
-        } else if kind.is_file()
-            && path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|e| TEXT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-        {
+            walk(root, &path, depth + 1, formats, found)?;
+        } else if kind.is_file() && formats.accepts(&path) {
             found.push((name_of(path.strip_prefix(root).ok(), &path)?, path));
         }
     }
     Ok(())
 }
 
-fn passages(name: &str, path: &Path) -> Result<Vec<Passage>, String> {
-    let size = fs::metadata(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?
-        .len();
-    if size > MAX_TOTAL_BYTES as u64 {
-        return Err(format!(
-            "{} is larger than the {MAX_TOTAL_BYTES} bytes one deployment can hold",
-            path.display()
-        ));
+/// Documents of a JSON Lines file, read as the import goes.
+fn json_lines(path: &str) -> Result<impl Iterator<Item = Input>, String> {
+    #[derive(Deserialize)]
+    struct Line {
+        name: String,
+        text: String,
     }
-    let bytes =
-        fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let text = String::from_utf8(bytes)
-        .ok()
-        .filter(|text| !text.contains('\0'))
-        .ok_or_else(|| {
-            format!(
-                "{} is not UTF-8 text; convert it to text first (PDF and office files are not read)",
-                path.display()
-            )
-        })?;
-    let file_digest = hex(&Sha256::digest(text.as_bytes()));
-    let pieces = split(&text);
-    if pieces.is_empty() {
-        return Err(format!("{} holds no text", path.display()));
-    }
-    let count = pieces.len();
-    pieces
-        .into_iter()
+    let file = File::open(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    let label = path.to_owned();
+    Ok(BufReader::new(file)
+        .lines()
         .enumerate()
-        .map(|(index, piece)| {
-            let part = index + 1;
-            let digest = Sha256::digest(json!([name, file_digest, part]).to_string().as_bytes());
-            Ok(Passage {
-                id: asset(&format!("doc-{}", hex(&digest[..12])))?,
-                evidence: MemoryEvidenceRef::new(format!(
-                    "file:{name}#sha256={file_digest};part={part}/{count}"
-                ))
-                .map_err(|error| error.to_string())?,
-                text: piece.to_owned(),
-            })
-        })
-        .collect()
+        .filter(|(_, line)| !matches!(line, Ok(line) if line.trim().is_empty()))
+        .map(move |(index, line)| {
+            let decoded = line
+                .map_err(|error| error.to_string())
+                .and_then(|line| serde_json::from_str::<Line>(&line).map_err(|e| e.to_string()));
+            match decoded {
+                Ok(line) => Input::text(line.name, line.text),
+                Err(error) => Input::refused(format!("{label}:{}", index + 1), error),
+            }
+        }))
 }
 
-fn asset(id: &str) -> Result<MemoryAssetId, String> {
-    MemoryAssetId::new(id).map_err(|error| format!("invalid document identifier: {error}"))
-}
-
-/// Source name recorded at import, if the asset came from a file.
-fn source_of(store: &ProviderGenerationStore, id: &MemoryAssetId) -> String {
-    evidence_of(store, id)
-        .strip_prefix("file:")
-        .and_then(|reference| reference.split('#').next())
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn evidence_of(store: &ProviderGenerationStore, id: &MemoryAssetId) -> String {
-    store
-        .governance()
-        .graph
-        .descriptor(id)
-        .and_then(|descriptor| descriptor.lineage.evidence().next())
-        .map(|evidence| evidence.as_str().to_owned())
-        .unwrap_or_default()
-}
-
-/// The durable admission gates of this deployment, opened offline.
-struct Gate<'a> {
-    home: &'a Home,
-    store: Store,
-    deployment: Deployment,
-    actor: AuthenticatedActor,
-    batch: String,
-    calls: u64,
-}
-
-impl<'a> Gate<'a> {
-    fn open(home: &'a Home) -> Result<Self, String> {
-        let store = Store::open(home.state_dir().join(GOVERNANCE_DIR))
-            .map_err(|error| format!("cannot open the governance state: {error}"))?;
-        let revocations = store
-            .load_revocations(now()?)
-            .map_err(|error| format!("cannot read revocations: {error}"))?;
-        let actor = authenticate(home, Arc::new(Mutex::new(revocations)))?;
-        let loaded = store
-            .load()
-            .map_err(|error| format!("cannot read the governance state: {error}"))?
-            .ok_or("the governance state is missing; run `doctor`")?;
-        if loaded.torn_tail != 0 {
-            return Err("the audit journal ends with a torn record; restore a backup".into());
-        }
-        let deployment = Deployment::restore(loaded.snapshot, &loaded.journal, &loaded.governance)
-            .map_err(|error| format!("cannot restore the governance state: {error}"))?;
-        Ok(Self {
-            home,
-            store,
-            deployment,
-            actor,
-            batch: random_hex(8),
-            calls: 0,
-        })
-    }
-
-    /// Admit and durably audit the write of `count` passages.
-    fn admit(&mut self, count: usize) -> Result<(), String> {
-        self.calls += 1;
-        let config = &self.home.config;
-        let request = GatewayRequest {
-            tenant: config.tenant.clone(),
-            actor: config.actor.clone(),
-            tool: GOVERNED_EVIDENCE_WRITE_TOOL.into(),
-            request_id: format!("import-{}-{}", self.batch, self.calls),
-        };
-        let cost_tokens = config
-            .call_cost_tokens
-            .checked_mul(count as u64)
-            .ok_or("the import cost overflows")?;
-        let outcome = self.deployment.admit(Call {
-            actor: &self.actor,
-            request: &request,
-            model: &config.model,
-            cost_tokens,
-            variant: None,
-            justification: None,
-        });
-        let first = self.store.next_sequence();
-        let decisions: Vec<_> = self
-            .deployment
-            .audit()
-            .filter(|record| record.sequence >= first)
-            .cloned()
-            .collect();
-        // Journal first, snapshot second, as the server does.
-        self.store
-            .append(&decisions)
-            .map_err(|error| format!("cannot write the audit journal: {error}"))?;
-        self.store
-            .save_snapshot(&self.deployment.snapshot())
-            .map_err(|error| format!("cannot save the governance state: {error}"))?;
-        match outcome {
-            Outcome::Forwarded => Ok(()),
-            Outcome::Replayed => Err("the import request identifier was already used".into()),
-            Outcome::Refused(refusal) => Err(format!("the import was refused: {refusal:?}")),
-        }
-    }
+fn review(home: &Home, reason: &str) -> Result<Review, String> {
+    Ok(Review {
+        at: now()?,
+        actor: format!("operator of {}", home.config.org),
+        reason: reason.to_owned(),
+    })
 }
 
 fn import(args: &Args) -> Result<(), String> {
@@ -351,264 +248,174 @@ fn import(args: &Args) -> Result<(), String> {
         (false, Some(_)) => return Err("--reason is only used with --verify".into()),
         (false, None) => None,
     };
-    if args.has("replace") && reason.is_none() {
-        // Otherwise the old version would disappear before the new one is usable.
-        return Err("--replace requires --verify".into());
-    }
-    // Read and split everything before the first change.
-    let mut imported = BTreeMap::new();
-    for (name, path) in collect(&args.positional)? {
-        let passages = passages(&name, &path)?;
-        imported.insert(name, passages);
-    }
-    let selected: BTreeSet<MemoryAssetId> = imported
-        .values()
-        .flatten()
-        .map(|passage| passage.id.clone())
-        .collect();
-
-    let home = Home::open(&args.home()?)?;
-    let mut store = home.open_provider()?;
-    let known: BTreeSet<_> = store
-        .operator_records()
-        .map(|record| record.asset_id.clone())
-        .collect();
-    let purged: BTreeSet<_> = store
-        .operator_records()
-        .filter(|record| record.purged)
-        .map(|record| record.asset_id.clone())
-        .collect();
-    if let Some((name, _)) = imported
-        .iter()
-        .find(|(_, passages)| passages.iter().any(|passage| purged.contains(&passage.id)))
-    {
-        return Err(format!(
-            "this exact version of {name:?} was purged and purged content never comes back; \
-             store it under another file name if that is intended"
-        ));
-    }
-    // An identifier is derived from the content; anything else under it is foreign.
-    let foreign = store.operator_records().any(|record| {
-        imported.values().flatten().any(|passage| {
-            &passage.id == record.asset_id && passage.text.as_bytes() != record.payload
-        })
-    });
-    if foreign {
-        return Err("a stored document has the identifier but not the content of this file".into());
-    }
-    let stored: usize = store.operator_records().map(|r| r.payload.len()).sum();
-    let files = imported.len();
-    let fresh: Vec<Passage> = imported
-        .values_mut()
-        .flat_map(std::mem::take)
-        .filter(|passage| !known.contains(&passage.id))
-        .collect();
-    let added: usize = fresh.iter().map(|passage| passage.text.len()).sum();
-    if stored + added > MAX_TOTAL_BYTES {
-        return Err(format!(
-            "this import needs {added} bytes but only {} of {MAX_TOTAL_BYTES} are free; \
-             purge documents or use another deployment",
-            MAX_TOTAL_BYTES - stored
-        ));
-    }
-
-    let new_passages = fresh.len();
-    if new_passages > 0 {
-        let mut gate = Gate::open(&home)?;
-        let mut queue = fresh.into_iter().peekable();
-        while queue.peek().is_some() {
-            let writes: Vec<_> = queue
-                .by_ref()
-                .take(MAX_EVIDENCE_BATCH)
-                .map(|passage| AcceptedEvidenceWrite {
-                    asset_id: passage.id,
-                    evidence: passage.evidence,
-                    embedding: embed(&passage.text),
-                    payload: passage.text.into_bytes(),
-                })
-                .collect();
-            let count = writes.len();
-            // Validate completely, then charge, then publish.
-            let prepared = store
-                .prepare_unverified_evidence_batch(writes)
-                .map_err(|error| error.to_string())?;
-            gate.admit(count)?;
-            store = store
-                .commit_prepared_evidence_batch(prepared)
-                .map_err(|error| error.to_string())?
-                .0;
-        }
-    }
-    println!("{files} file(s) read, {new_passages} new passage(s) stored");
-
-    if let Some(reason) = reason {
-        let pending = pending(&store, |record| selected.contains(record.asset_id));
-        store = promote(&home, store, pending, reason)?;
-    } else if new_passages > 0 {
-        println!(
-            "Not recallable yet: review with `documents list --pending`, then `documents verify`."
-        );
-    }
-
-    let outdated: Vec<MemoryAssetId> = store
-        .operator_records()
-        .filter(|record| !record.purged && !selected.contains(record.asset_id))
-        .filter(|record| imported.contains_key(&source_of(&store, record.asset_id)))
-        .map(|record| record.asset_id.clone())
-        .collect();
-    if args.has("replace") {
-        erase(&home, store, outdated)?;
-    } else if !outdated.is_empty() {
-        println!(
-            "Warning: {} passage(s) from earlier versions of these files are still stored; \
-             run the import again with --replace to purge them.",
-            outdated.len()
-        );
-    }
-    Ok(())
-}
-
-fn pending(
-    store: &ProviderGenerationStore,
-    selected: impl Fn(&OperatorRecord<'_>) -> bool,
-) -> BTreeSet<MemoryAssetId> {
-    store
-        .operator_records()
-        .filter(is_pending)
-        .filter(selected)
-        .map(|record| record.asset_id.clone())
-        .collect()
-}
-
-fn is_pending(record: &OperatorRecord<'_>) -> bool {
-    record.state == MemoryAssetState::Active
-        && matches!(
-            record.trust,
-            MemoryValidationState::Unverified | MemoryValidationState::Corroborated
-        )
-}
-
-fn names(ids: impl IntoIterator<Item = impl std::borrow::Borrow<MemoryAssetId>>) -> Vec<String> {
-    ids.into_iter()
-        .map(|id| id.borrow().as_str().to_owned())
-        .collect()
-}
-
-fn promote(
-    home: &Home,
-    store: ProviderGenerationStore,
-    ids: BTreeSet<MemoryAssetId>,
-    reason: &str,
-) -> Result<ProviderGenerationStore, String> {
-    if ids.is_empty() {
-        println!("Nothing to verify: every selected document is already verified");
-        return Ok(store);
-    }
-    let prepared = store
-        .prepare_verification(
-            &home.config.tenant_id()?,
-            &ids,
-            &format!("operator:{reason}"),
-        )
-        .map_err(|error| format!("cannot verify: {error}"))?;
-    let detail = json!({"assets": names(&ids), "reason": reason});
-    home.journal("verify", "started", detail)?;
-    let (store, receipt) = store
-        .commit_prepared_verification(prepared)
-        .map_err(|error| format!("cannot verify: {error}"))?;
-    home.journal(
-        "verify",
-        "completed",
-        json!({"generation": receipt.generation, "promoted": receipt.promoted}),
-    )?;
-    println!("{} passage(s) verified and recallable", receipt.promoted);
-    Ok(store)
-}
-
-fn erase(
-    home: &Home,
-    mut store: ProviderGenerationStore,
-    ids: Vec<MemoryAssetId>,
-) -> Result<(), String> {
-    if ids.is_empty() {
-        println!("Nothing to purge");
-        return Ok(());
-    }
-    let tenant = home.config.tenant_id()?;
-    home.journal("purge", "started", json!({"assets": names(&ids)}))?;
-    let count = ids.len();
-    for id in ids {
-        // A purge also removes everything derived from the asset.
-        let gone = store
-            .operator_records()
-            .any(|record| record.asset_id == &id && record.purged);
-        if gone {
-            continue;
-        }
-        let prepared = store
-            .prepare_purge(&tenant, id)
-            .map_err(|error| format!("cannot purge: {error}"))?;
-        store = store
-            .commit_prepared_purge(prepared)
-            .map_err(|error| format!("cannot purge: {error}"))?
-            .0;
-    }
-    home.journal(
-        "purge",
-        "completed",
-        json!({"generation": store.generation()}),
-    )?;
-    println!("{count} passage(s) purged. Existing backups still contain them.");
-    Ok(())
-}
-
-/// Identifiers named by position or by `--source`; every one must exist.
-fn selection(
-    args: &Args,
-    store: &ProviderGenerationStore,
-) -> Result<BTreeSet<MemoryAssetId>, String> {
-    let selected: BTreeSet<_> = match (args.get("source"), args.positional.is_empty()) {
-        (Some(source), true) => store
-            .operator_records()
-            .filter(|record| !record.purged && source_of(store, record.asset_id) == source)
-            .map(|record| record.asset_id.clone())
-            .collect(),
-        (None, false) => args
+    let formats = Formats::new(args)?;
+    // Everything the operator may have mistyped is checked before any change.
+    let inputs: Box<dyn Iterator<Item = Input>> = if args.has("jsonl") {
+        let files = args
             .positional
             .iter()
-            .map(|id| asset(id))
-            .collect::<Result<_, _>>()?,
-        _ => return Err("name documents either by identifier or with --source NAME".into()),
+            .map(|path| json_lines(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        Box::new(files.into_iter().flatten())
+    } else {
+        let files = collect(&args.positional, &formats)?;
+        Box::new(
+            files
+                .into_iter()
+                .map(|(name, path)| formats.input(name, path)),
+        )
     };
-    if selected.is_empty() {
+
+    let home = Home::open(&args.home()?)?;
+    let mut writer = home.corpus_writer()?;
+    let options = ImportOptions {
+        review: reason.map(|reason| review(&home, reason)).transpose()?,
+        max_bytes: Some(home.config.max_corpus_bytes),
+    };
+    home.journal("import", "started", json!({"verified": reason.is_some()}))?;
+    let mut progress = std::io::stderr().is_terminal().then(std::io::stderr);
+    let report = writer
+        .import(inputs, &options, |state| {
+            if let Some(terminal) = &mut progress {
+                let _ = write!(
+                    terminal,
+                    "\r{} document(s), {} MB stored",
+                    state.report.added,
+                    state.report.added_bytes / 1_000_000
+                );
+            }
+        })
+        .map_err(|error| {
+            format!("{error}. Documents already stored remain; run the same import to continue")
+        })?;
+    if let Some(mut terminal) = progress {
+        let _ = writeln!(terminal);
+    }
+    let status = writer.corpus().status().map_err(|e| e.to_string())?;
+    home.journal(
+        "import",
+        "completed",
+        json!({
+            "generation": status.generation, "added": report.added,
+            "added_bytes": report.added_bytes, "unchanged": report.unchanged,
+            "verified": report.reviewed, "replaced": report.replaced, "skipped": report.skipped
+        }),
+    )?;
+    println!(
+        "{} document(s) added ({} bytes), {} unchanged, {} earlier version(s) replaced",
+        report.added, report.added_bytes, report.unchanged, report.replaced
+    );
+    if status.pending_sources > 0 {
+        println!(
+            "{} document(s) wait for a review and are not served: see `documents list --pending`, \
+             then `documents verify`.",
+            status.pending_sources
+        );
+    }
+    if report.skipped > 0 {
+        for (name, reason) in &report.skipped_inputs {
+            eprintln!("skipped {}: {}", printable(name), printable(reason));
+        }
+        return Err(format!(
+            "{} document(s) could not be read; the others are stored",
+            report.skipped
+        ));
+    }
+    Ok(())
+}
+
+/// Every stored document, or those waiting for a review too, page by page.
+fn each_document(
+    corpus: &Corpus,
+    name_contains: Option<&str>,
+    mut visit: impl FnMut(SourceInfo) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut from = Some(0);
+    while let Some(start) = from {
+        let page = corpus
+            .sources(name_contains, true, start, PAGE)
+            .map_err(|error| error.to_string())?;
+        page.sources.into_iter().try_for_each(&mut visit)?;
+        from = page.next;
+    }
+    Ok(())
+}
+
+/// Documents given by number, or by exact name with `--name`.
+fn selected(args: &Args, corpus: &Corpus) -> Result<BTreeSet<u64>, String> {
+    let mut wanted = BTreeSet::new();
+    for number in &args.positional {
+        wanted.insert(document_number(number)?);
+    }
+    let mut found = BTreeSet::new();
+    match (args.get("name"), wanted.is_empty()) {
+        (Some(name), true) => each_document(corpus, Some(name), |document| {
+            if document.name == name {
+                found.insert(document.source);
+            }
+            Ok(())
+        })?,
+        (None, false) => {
+            for number in wanted {
+                let page = corpus
+                    .sources(None, true, number, 1)
+                    .map_err(|error| error.to_string())?;
+                if page.sources.first().map(|document| document.source) != Some(number) {
+                    return Err(format!("no stored document has the number {number}"));
+                }
+                found.insert(number);
+            }
+        }
+        _ => return Err("name documents either by number or with --name NAME".into()),
+    }
+    if found.is_empty() {
         return Err("no stored document matches".into());
     }
-    if let Some(unknown) = selected
-        .iter()
-        .find(|id| store.governance().graph.descriptor(id).is_none())
-    {
-        return Err(format!("unknown document {:?}", unknown.as_str()));
-    }
-    Ok(selected)
+    Ok(found)
+}
+
+fn document_number(text: &str) -> Result<u64, String> {
+    text.parse()
+        .map_err(|_| format!("{text:?} is not a document number; see `documents list`"))
 }
 
 fn verify(args: &Args) -> Result<(), String> {
     let reason = args.required("reason")?;
     let home = Home::open(&args.home()?)?;
-    let store = home.open_provider()?;
-    let ids = if args.has("all-pending") {
-        if !args.positional.is_empty() || args.get("source").is_some() {
+    let mut writer = home.corpus_writer()?;
+    let named;
+    let (selection, detail) = if args.has("all-pending") {
+        if !args.positional.is_empty() || args.get("name").is_some() {
             return Err("--all-pending cannot be combined with another selection".into());
         }
-        pending(&store, |_| true)
-    } else if args.get("source").is_some() {
-        let named = selection(args, &store)?;
-        pending(&store, |record| named.contains(record.asset_id))
+        (Selection::All, json!("all pending"))
     } else {
-        // Explicit identifiers are taken literally: an ineligible one is an error.
-        selection(args, &store)?
+        named = selected(args, writer.corpus())?;
+        (Selection::Sources(&named), numbers(&named))
     };
-    promote(&home, store, ids, reason).map(drop)
+    home.journal("verify", "started", json!({ "documents": detail }))?;
+    let change = writer
+        .review(selection, review(&home, reason)?)
+        .map_err(|error| format!("cannot verify: {error}"))?;
+    home.journal(
+        "verify",
+        "completed",
+        json!({"verified": change.sources, "replaced": change.replaced}),
+    )?;
+    println!(
+        "{} document(s) verified and served, {} earlier version(s) replaced",
+        change.sources, change.replaced
+    );
+    Ok(())
+}
+
+/// Numbers for the journal, bounded so that an entry stays small.
+fn numbers(documents: &BTreeSet<u64>) -> serde_json::Value {
+    const SHOWN: usize = 1000;
+    json!({
+        "count": documents.len(),
+        "numbers": documents.iter().take(SHOWN).collect::<Vec<_>>()
+    })
 }
 
 fn purge(args: &Args) -> Result<(), String> {
@@ -616,121 +423,109 @@ fn purge(args: &Args) -> Result<(), String> {
         return Err("a purge is permanent; repeat the command with --yes".into());
     }
     let home = Home::open(&args.home()?)?;
-    let store = home.open_provider()?;
-    let ids = selection(args, &store)?;
-    erase(&home, store, ids.into_iter().collect())
+    let mut writer = home.corpus_writer()?;
+    let documents = selected(args, writer.corpus())?;
+    home.journal(
+        "purge",
+        "started",
+        json!({ "documents": numbers(&documents) }),
+    )?;
+    let change = writer
+        .purge(&documents)
+        .map_err(|error| format!("cannot purge: {error}"))?;
+    home.journal("purge", "completed", json!({ "purged": change.sources }))?;
+    println!(
+        "{} document(s) purged. Existing backups still contain them: make a new one with \
+         `backup --keep 1`.",
+        change.sources
+    );
+    Ok(())
 }
 
 fn list(args: &Args) -> Result<(), String> {
     args.no_positional()?;
     let home = Home::open(&args.home()?)?;
-    let store = home.open_provider()?;
+    let corpus = home.corpus()?;
+    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     let mut shown = 0;
-    for record in store.operator_records() {
-        if record.purged || (args.has("pending") && !is_pending(&record)) {
-            continue;
+    let written = |error| format!("cannot write the list: {error}");
+    each_document(&corpus, args.get("name"), |document| {
+        if args.has("pending") && document.review.is_some() {
+            return Ok(());
         }
         shown += 1;
-        let text = String::from_utf8_lossy(record.payload);
-        let evidence = evidence_of(&store, record.asset_id);
         if args.has("json") {
-            println!(
-                "{}",
-                json!({
-                    "id": record.asset_id.as_str(), "trust": trust(record.trust),
-                    "active": record.state == MemoryAssetState::Active,
-                    "bytes": record.payload.len(), "evidence": evidence,
-                })
-            );
-        } else {
-            let preview: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            println!(
-                "{}  {:<11}  {}\n    {}",
-                record.asset_id.as_str(),
-                trust(record.trust),
-                printable(&evidence),
-                printable(&preview.chars().take(100).collect::<String>()),
-            );
+            let line = json!({
+                "document": document.source, "name": document.name, "bytes": document.bytes,
+                "sha256": hex(&document.sha256), "verified": document.review.is_some(),
+                "reason": document.review.map(|review| review.reason)
+            });
+            return writeln!(output, "{line}").map_err(written);
         }
-    }
+        let state = match document.review {
+            Some(_) => "verified",
+            None => "pending",
+        };
+        writeln!(
+            output,
+            "{:>8}  {state:<8}  {:>12}  {}",
+            document.source,
+            document.bytes,
+            printable(&document.name)
+        )
+        .map_err(written)
+    })?;
     if !args.has("json") {
-        println!("{shown} passage(s)");
+        writeln!(output, "{shown} document(s)").map_err(written)?;
     }
-    Ok(())
+    output.flush().map_err(written)
 }
 
 fn show(args: &Args) -> Result<(), String> {
-    let [id] = args.positional.as_slice() else {
-        return Err("documents show needs exactly one identifier".into());
+    let [number] = args.positional.as_slice() else {
+        return Err("documents show needs exactly one document number".into());
     };
+    let source = document_number(number)?;
     let home = Home::open(&args.home()?)?;
-    let store = home.open_provider()?;
-    let record = store
-        .operator_records()
-        .find(|record| record.asset_id.as_str() == id && !record.purged)
-        .ok_or_else(|| format!("unknown document {id:?}"))?;
-    println!(
-        "id: {id}\ntrust: {}\nevidence: {}\n",
-        trust(record.trust),
-        printable(&evidence_of(&store, record.asset_id))
-    );
-    println!("{}", printable(&String::from_utf8_lossy(record.payload)));
+    let corpus = home.corpus()?;
+    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut offset = 0;
+    loop {
+        let part = corpus
+            .read_for_review(Cursor { source, offset }, READ_BYTES)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("no stored document has the number {source}"))?;
+        output
+            .write_all(printable(&part.text).as_bytes())
+            .map_err(|error| format!("cannot write the document: {error}"))?;
+        offset = part.end();
+        if offset >= part.total {
+            return output
+                .flush()
+                .map_err(|error| format!("cannot write the document: {error}"));
+        }
+    }
+}
+
+fn search(args: &Args) -> Result<(), String> {
+    if args.positional.is_empty() {
+        return Err("documents search needs a question or keywords".into());
+    }
+    let limit = args.number("limit", 5)? as usize;
+    let home = Home::open(&args.home()?)?;
+    let hits = home
+        .corpus()?
+        .search(SearchRequest::new(&args.positional.join(" "), limit))
+        .map_err(|error| error.to_string())?;
+    for hit in &hits {
+        println!(
+            "{} (document {}, byte {})\n{}\n",
+            printable(&hit.name),
+            hit.source,
+            hit.offset,
+            printable(&hit.text)
+        );
+    }
+    println!("{} passage(s)", hits.len());
     Ok(())
-}
-
-/// Stored text may come from a model: never let it drive the operator's terminal.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\n' | '\t' => c,
-            c if c.is_control() => '\u{fffd}',
-            c => c,
-        })
-        .collect()
-}
-
-fn trust(state: MemoryValidationState) -> &'static str {
-    match state {
-        MemoryValidationState::Unverified => "unverified",
-        MemoryValidationState::Corroborated => "corroborated",
-        MemoryValidationState::Verified => "verified",
-        MemoryValidationState::Disputed => "disputed",
-        MemoryValidationState::Quarantined => "quarantined",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splitting_is_lossless_and_bounded() {
-        let paragraphs = "First paragraph, été.\n\n".repeat(900);
-        let unbroken = "é".repeat(MAX_CHUNK_BYTES);
-        for text in [paragraphs.as_str(), unbroken.as_str(), "short"] {
-            let pieces = split(text);
-            assert_eq!(pieces.concat(), text);
-            assert!(pieces.iter().all(|piece| piece.len() <= MAX_CHUNK_BYTES));
-        }
-        assert!(split(&paragraphs)
-            .iter()
-            .all(|piece| piece.starts_with("First")));
-        assert!(split(" \n\n ").is_empty());
-    }
-
-    #[test]
-    fn embeddings_are_deterministic_unit_vectors() {
-        for text in ["Refund policy: 30 days", "", "!!!"] {
-            let vector = embed(text);
-            assert_eq!(vector, embed(text));
-            assert_eq!(vector.len(), EMBEDDING_DIMENSION);
-            let norm: f32 = vector.iter().map(|value| value * value).sum();
-            assert!((norm - 1.0).abs() < 1e-5, "{text:?}: {norm}");
-        }
-    }
-
-    #[test]
-    fn terminal_escapes_are_neutralised() {
-        assert_eq!(printable("a\u{1b}[2Jb\n"), "a\u{fffd}[2Jb\n");
-    }
 }

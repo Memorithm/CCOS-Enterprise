@@ -44,6 +44,15 @@ struct MutationReceipt {
 }
 
 impl MutationArguments {
+    /// The asset this mutation concerns, for the durable start record.
+    fn asset_id(&self) -> Option<&MemoryAssetId> {
+        match self {
+            Self::Evidence(write) => Some(&write.asset_id),
+            Self::Purge(asset_id) => Some(asset_id),
+            Self::Rotate => None,
+        }
+    }
+
     fn prepare(
         self,
         store: &ProviderGenerationStore,
@@ -91,9 +100,7 @@ impl PreparedMutation {
                 let (next, receipt) = store
                     .rotate_encryption(&tenant)
                     .map_err(|e| e.to_string())?;
-                let value = json!({"content":[{"type":"text","text":"Tenant provider key rotation completed"}],
-                    "structuredContent":{"tool":GOVERNED_KEY_ROTATE_TOOL,"generation":receipt.generation,
-                        "key_id":receipt.key_id,"provider_image_sha256":hex_digest(receipt.image_digest)}});
+                let value = rotation_result(&receipt);
                 Ok((
                     next,
                     MutationReceipt {
@@ -127,12 +134,7 @@ impl PreparedMutation {
                 let (next, receipt) = store
                     .commit_prepared_purge(prepared)
                     .map_err(|e| e.to_string())?;
-                let value = json!({
-                    "content": [{"type": "text", "text": "Governed provider purge and compaction completed"}],
-                    "structuredContent": { "tool": GOVERNED_PURGE_TOOL, "generation": receipt.generation,
-                        "asset_id": receipt.asset_id.as_str(), "purged_assets_total": receipt.purged_assets,
-                        "provider_image_sha256": hex_digest(receipt.image_digest) }
-                });
+                let value = purge_result(&receipt);
                 Ok((
                     next,
                     MutationReceipt {
@@ -230,6 +232,12 @@ impl Server {
                     self.config.call_cost_tokens,
                     arguments,
                 );
+                // Enough for a restart to tell whether publication happened.
+                effect.governed_base_generation = self
+                    .governed_memory
+                    .as_ref()
+                    .map(ProviderGenerationStore::generation);
+                effect.governed_asset_id = parsed.asset_id().map(|id| id.as_str().to_string());
                 if let Err(error) = write_effect(&effect_path(&self.config.state_dir), &effect) {
                     self.poisoned = Some(error.clone());
                     return Err((
@@ -383,10 +391,13 @@ impl Server {
                 output_sha256,
             },
         )?;
-        let restored = checkpoint.restore().map_err(|restore_error| {
-            self.poisoned = Some(restore_error.clone());
-            (-32000, "Enterprise admission rollback failed".to_string())
-        })?;
+        let restored =
+            checkpoint
+                .restore(self.front_door.deployment())
+                .map_err(|restore_error| {
+                    self.poisoned = Some(restore_error.clone());
+                    (-32000, "Enterprise admission rollback failed".to_string())
+                })?;
         *self.front_door.deployment_mut() = restored;
         if let Err(settle_error) = self
             .front_door
@@ -538,7 +549,32 @@ fn parse_arguments(arguments: &Value) -> Result<GovernedEvidenceArguments, Strin
     })
 }
 
-fn evidence_write_result(receipt: &EvidenceGenerationReceipt) -> Value {
+pub(super) fn rotation_result(receipt: &EncryptionRotationReceipt) -> Value {
+    json!({
+        "content": [{"type": "text", "text": "Tenant provider key rotation completed"}],
+        "structuredContent": {
+            "tool": GOVERNED_KEY_ROTATE_TOOL,
+            "generation": receipt.generation,
+            "key_id": receipt.key_id,
+            "provider_image_sha256": hex_digest(receipt.image_digest)
+        }
+    })
+}
+
+pub(super) fn purge_result(receipt: &PurgeReceipt) -> Value {
+    json!({
+        "content": [{"type": "text", "text": "Governed provider purge and compaction completed"}],
+        "structuredContent": {
+            "tool": GOVERNED_PURGE_TOOL,
+            "generation": receipt.generation,
+            "asset_id": receipt.asset_id.as_str(),
+            "purged_assets_total": receipt.purged_assets,
+            "provider_image_sha256": hex_digest(receipt.image_digest)
+        }
+    })
+}
+
+pub(super) fn evidence_write_result(receipt: &EvidenceGenerationReceipt) -> Value {
     json!({
         "content": [{
             "type": "text",
@@ -556,7 +592,7 @@ fn evidence_write_result(receipt: &EvidenceGenerationReceipt) -> Value {
     })
 }
 
-fn hex_digest(digest: [u8; 32]) -> String {
+pub(super) fn hex_digest(digest: [u8; 32]) -> String {
     let mut output = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;

@@ -114,30 +114,64 @@ pub fn verify_manifest(text: &str) -> Result<ReleaseManifest, LicenseError> {
 
 /// Compare two dotted versions numerically (`0.10.0` > `0.9.9`; a missing
 /// segment reads as 0; non-numeric segments compare as 0 — good enough for
-/// the `CARGO_PKG_VERSION` shapes we publish). Returns the usual ordering.
+/// the `CARGO_PKG_VERSION` shapes we publish). A pre-release precedes its
+/// release and pre-releases order as in Semantic Versioning, so that neither
+/// can be offered as an update of the other; build metadata does not count.
+/// Returns the usual ordering.
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse = |v: &str| -> Vec<u64> {
-        v.trim()
+    use std::cmp::Ordering;
+
+    fn split(version: &str) -> (Vec<u64>, Option<&str>) {
+        let version = version.trim().split('+').next().unwrap_or_default();
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
+        let numbers = core
             .split('.')
             .map(|s| {
-                s.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0)
+                let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+                s[..digits].parse().unwrap_or(0)
             })
-            .collect()
-    };
-    let (a, b) = (parse(a), parse(b));
-    let n = a.len().max(b.len());
-    for i in 0..n {
-        let (x, y) = (a.get(i).unwrap_or(&0), b.get(i).unwrap_or(&0));
-        match x.cmp(y) {
-            std::cmp::Ordering::Equal => continue,
-            other => return other,
+            .collect();
+        (numbers, pre)
+    }
+
+    fn identifier(a: &str, b: &str) -> Ordering {
+        match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(a), Ok(b)) => a.cmp(&b),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => a.cmp(b),
         }
     }
-    std::cmp::Ordering::Equal
+
+    let ((a, a_pre), (b, b_pre)) = (split(a), split(b));
+    for i in 0..a.len().max(b.len()) {
+        let order = a.get(i).unwrap_or(&0).cmp(b.get(i).unwrap_or(&0));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            let (mut a, mut b) = (a.split('.'), b.split('.'));
+            loop {
+                match (a.next(), b.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(a), Some(b)) => match identifier(a, b) {
+                        Ordering::Equal => {}
+                        order => return order,
+                    },
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -151,6 +185,25 @@ mod tests {
         assert_eq!(compare_versions("0.10.0", "0.9.9"), Ordering::Greater);
         assert_eq!(compare_versions("1.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_versions("1.0.1", "1.0"), Ordering::Greater);
+    }
+
+    #[test]
+    fn a_pre_release_precedes_its_release() {
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+            "1.0.1-pre",
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(compare_versions(pair[0], pair[1]), Ordering::Less);
+            assert_eq!(compare_versions(pair[1], pair[0]), Ordering::Greater);
+        }
+        assert_eq!(compare_versions("1.0.0+a", "1.0.0+b"), Ordering::Equal);
     }
 
     #[cfg(feature = "license-verify")]

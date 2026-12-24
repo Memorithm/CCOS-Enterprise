@@ -1013,10 +1013,12 @@ fn read_effect(path: &Path) -> Result<Option<EffectRecord>, String> {
     }
 }
 
+/// The deployment before an admission. The audit trail only grows, so the
+/// records that precede the checkpoint are read from the deployment itself:
+/// copying them would make every call slower than the one before.
 #[derive(Clone)]
 struct DeploymentCheckpoint {
     snapshot: DeploymentSnapshot,
-    audit: Vec<AuditRecord>,
     governance: Vec<GovernanceRecord>,
 }
 
@@ -1024,13 +1026,17 @@ impl DeploymentCheckpoint {
     fn capture(deployment: &Deployment) -> Self {
         Self {
             snapshot: deployment.snapshot(),
-            audit: deployment.audit().cloned().collect(),
             governance: deployment.governance().cloned().collect(),
         }
     }
 
-    fn restore(self) -> Result<Deployment, String> {
-        Deployment::restore(self.snapshot, &self.audit, &self.governance)
+    fn restore(self, current: &Deployment) -> Result<Deployment, String> {
+        let audit: Vec<AuditRecord> = current
+            .audit()
+            .take_while(|record| record.sequence < self.snapshot.sequence_watermark)
+            .cloned()
+            .collect();
+        Deployment::restore(self.snapshot, &audit, &self.governance)
             .map_err(|error| format!("cannot roll back failed backend admission: {error}"))
     }
 }
@@ -1045,11 +1051,13 @@ fn persist_deployment(store: &mut Store, deployment: &Deployment) -> Result<(), 
         ));
     }
 
-    let decisions: Vec<AuditRecord> = deployment
+    let mut decisions: Vec<AuditRecord> = deployment
         .audit()
-        .filter(|record| record.sequence >= store.next_sequence())
+        .rev()
+        .take_while(|record| record.sequence >= store.next_sequence())
         .cloned()
         .collect();
+    decisions.reverse();
     if !decisions.is_empty() {
         store
             .append(&decisions)
@@ -2301,10 +2309,12 @@ impl Server {
                 match result {
                     Ok(value) => value,
                     Err(error) => {
-                        let restored = checkpoint.restore().map_err(|restore_error| {
-                            self.poisoned = Some(restore_error.clone());
-                            (-32000, "Enterprise admission rollback failed".to_string())
-                        })?;
+                        let restored = checkpoint.restore(self.front_door.deployment()).map_err(
+                            |restore_error| {
+                                self.poisoned = Some(restore_error.clone());
+                                (-32000, "Enterprise admission rollback failed".to_string())
+                            },
+                        )?;
                         *self.front_door.deployment_mut() = restored;
                         if let Err(settle_error) = self
                             .front_door
@@ -2488,10 +2498,12 @@ impl Server {
                 match result {
                     Ok(value) => value,
                     Err(error) => {
-                        let restored = checkpoint.restore().map_err(|restore_error| {
-                            self.poisoned = Some(restore_error.clone());
-                            (-32000, "Enterprise admission rollback failed".to_string())
-                        })?;
+                        let restored = checkpoint.restore(self.front_door.deployment()).map_err(
+                            |restore_error| {
+                                self.poisoned = Some(restore_error.clone());
+                                (-32000, "Enterprise admission rollback failed".to_string())
+                            },
+                        )?;
                         *self.front_door.deployment_mut() = restored;
                         if let Err(settle_error) = self
                             .front_door
@@ -2779,10 +2791,12 @@ impl Server {
                 .backend_mut()
                 .inner_mut()
                 .discard_session(&request.tenant);
-            let restored = checkpoint.restore().map_err(|error| {
-                self.poisoned = Some(error.clone());
-                (-32000, "Enterprise admission rollback failed".to_string())
-            })?;
+            let restored = checkpoint
+                .restore(self.front_door.deployment())
+                .map_err(|error| {
+                    self.poisoned = Some(error.clone());
+                    (-32000, "Enterprise admission rollback failed".to_string())
+                })?;
             *self.front_door.deployment_mut() = restored;
             if let Some(record) = marker_for_request {
                 if record.state == EffectState::Failed {
@@ -2817,10 +2831,12 @@ impl Server {
         }
 
         if matches!(outcome, McpOutcome::UnknownTool) {
-            let restored = checkpoint.restore().map_err(|error| {
-                self.poisoned = Some(error.clone());
-                (-32000, "Enterprise catalogue rollback failed".to_string())
-            })?;
+            let restored = checkpoint
+                .restore(self.front_door.deployment())
+                .map_err(|error| {
+                    self.poisoned = Some(error.clone());
+                    (-32000, "Enterprise catalogue rollback failed".to_string())
+                })?;
             *self.front_door.deployment_mut() = restored;
             return Ok(tool_error("unknown CCOS Enterprise tool"));
         }

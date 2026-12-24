@@ -247,10 +247,12 @@ impl Server {
                 match result {
                     Ok(value) => value,
                     Err(error) => {
-                        let restored = checkpoint.restore().map_err(|restore_error| {
-                            self.poisoned = Some(restore_error.clone());
-                            (-32000, "Enterprise admission rollback failed".to_string())
-                        })?;
+                        let restored = checkpoint.restore(self.front_door.deployment()).map_err(
+                            |restore_error| {
+                                self.poisoned = Some(restore_error.clone());
+                                (-32000, "Enterprise admission rollback failed".to_string())
+                            },
+                        )?;
                         *self.front_door.deployment_mut() = restored;
                         if let Err(settle_error) = self
                             .front_door

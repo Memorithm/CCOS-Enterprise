@@ -2207,7 +2207,7 @@ impl Deployment {
         self.tenants.get(tenant).map(TenantState::spent)
     }
 
-    pub fn audit(&self) -> impl Iterator<Item = &AuditRecord> {
+    pub fn audit(&self) -> impl DoubleEndedIterator<Item = &AuditRecord> {
         self.audit.iter()
     }
 

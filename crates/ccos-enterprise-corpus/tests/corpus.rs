@@ -290,6 +290,45 @@ fn every_occurrence_is_counted_and_reachable() {
     assert!(corpus.find(find("  ")).is_err());
 }
 
+/// One line without any place to cut it: parts end in the middle of words.
+#[test]
+fn occurrences_cut_by_the_storage_are_counted_and_shown() {
+    for (text, needle) in [
+        ("needle".repeat(40_000), "needle"),
+        ("abc".repeat(80_000), "abcab"),
+        ("a".repeat(200_003), "aaaaaaa"),
+        ("délai\u{a0} de ".repeat(20_000), "délai de"),
+    ] {
+        let store = Store::new();
+        store.import(vec![Input::text("line.txt", &text)], true);
+        let corpus = store.corpus();
+        let normal = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let expected = normal.matches(needle).count() as u64;
+        for ignore_case in [false, true] {
+            let mut request = FindRequest {
+                ignore_case,
+                limit: 7_000,
+                ..find(needle)
+            };
+            let mut places = Vec::new();
+            loop {
+                let page = corpus.find(request).unwrap();
+                assert_eq!((page.total, page.sources), (expected, 1), "{needle}");
+                places.extend(page.occurrences);
+                if page.next.is_none() {
+                    break;
+                }
+                request.from = page.next;
+            }
+            assert_eq!(places.len() as u64, expected, "{needle}");
+            for place in places {
+                let shown = place.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(shown.contains(needle), "{needle} at {}", place.offset);
+            }
+        }
+    }
+}
+
 #[test]
 fn only_reviewed_sources_are_served_and_versions_replace_each_other() {
     let store = Store::new();

@@ -250,52 +250,29 @@ impl Corpus {
             offset: 0,
         });
         self.answer(|snapshot| {
-            let found = Self::for_segments(snapshot, |_, entry, loaded| {
-                let mut found = Found::default();
-                if matches!(entry.trust, Trust::Uniform(state) if !served(state, false)) {
-                    return Ok(found);
-                }
-                let states = self.states(entry, loaded)?;
-                let mut segment = self.segment(entry)?;
-                let mut window = Window::default();
-                let mut at = 0;
-                while at < entry.info.parts {
-                    let batch = segment.parts(at, PART_BATCH.min(entry.info.parts - at))?;
-                    for part in &batch {
-                        let state = states.of(at);
-                        at += 1;
-                        if !served(state, false) {
-                            continue;
-                        }
-                        let before = found.total;
-                        find_in_part(
-                            &mut segment,
-                            &mut window,
-                            part,
-                            &matcher,
-                            |offset, length| {
-                                found.total += 1;
-                                let here = Cursor {
-                                    source: part.source,
-                                    offset: part.offset + u64::from(offset - part.text.start),
-                                };
-                                // One more than the limit tells where to continue.
-                                if here >= from && found.places.len() <= request.limit {
-                                    found.places.push((here, part.clone(), offset, length));
-                                }
-                            },
-                        )?;
-                        if found.total > before {
-                            found.first.get_or_insert(part.source);
-                            if found.last != Some(part.source) {
-                                found.sources += 1;
-                                found.last = Some(part.source);
-                            }
-                        }
-                    }
-                }
-                Ok(found)
+            let start = Cursor {
+                source: 0,
+                offset: 0,
+            };
+            let mut found = Self::for_segments(snapshot, |number, _, _| {
+                self.find_in_segment(snapshot, number, &matcher, start, from, request.limit)
             })?;
+            // Each segment was searched on its own. An occurrence that ends in
+            // a later one rules out those that overlap it there.
+            let mut clear = start;
+            for (number, found) in found.iter_mut().enumerate() {
+                if found.earliest.is_some_and(|earliest| earliest < clear) {
+                    *found = self.find_in_segment(
+                        snapshot,
+                        number,
+                        &matcher,
+                        clear,
+                        from,
+                        request.limit,
+                    )?;
+                }
+                clear = clear.max(found.clear.unwrap_or(start));
+            }
             let mut page = FindPage {
                 total: 0,
                 sources: 0,
@@ -303,32 +280,180 @@ impl Corpus {
                 next: None,
             };
             let mut previous = None;
-            for (entry, found) in snapshot.manifest.segments.iter().zip(found) {
+            for (number, found) in found.into_iter().enumerate() {
                 page.total += found.total;
                 // A source that continues in the next segment counts once.
-                let repeated = found.first.is_some() && found.first == previous;
+                let first = found.earliest.map(|earliest| earliest.source);
+                let repeated = first.is_some() && first == previous;
                 page.sources += found.sources - u64::from(repeated);
                 previous = found.last.or(previous);
                 let mut segment = None;
-                for (place, part, offset, length) in found.places {
+                for place in found.places {
                     if page.occurrences.len() == request.limit {
-                        page.next.get_or_insert(place);
+                        page.next.get_or_insert(place.at);
                         break;
                     }
                     let segment = match &mut segment {
                         Some(open) => open,
-                        closed => closed.insert(self.segment(entry)?),
+                        closed => closed.insert(self.segment(&snapshot.manifest.segments[number])?),
                     };
                     page.occurrences.push(Occurrence {
-                        source: place.source,
-                        offset: place.offset,
-                        text: surroundings(segment, &part, offset, length, request.context)?,
-                        name: part.name,
+                        source: place.at.source,
+                        offset: place.at.offset,
+                        text: self.surroundings(
+                            snapshot,
+                            number,
+                            segment,
+                            &place,
+                            request.context,
+                        )?,
+                        name: place.part.name,
                     });
                 }
             }
             Ok(page)
         })
+    }
+
+    /// Find the occurrences that start in one segment, at `clear` or after.
+    /// Those at or after `from` are kept, up to one more than `limit`.
+    fn find_in_segment(
+        &self,
+        snapshot: &Snapshot,
+        number: usize,
+        matcher: &Matcher<'_>,
+        clear: Cursor,
+        from: Cursor,
+        limit: usize,
+    ) -> Result<Found, CorpusError> {
+        let entry = &snapshot.manifest.segments[number];
+        let mut found = Found::default();
+        if matches!(entry.trust, Trust::Uniform(state) if !served(state, false)) {
+            return Ok(found);
+        }
+        let states = self.states(entry, &snapshot.loaded[number])?;
+        let mut segment = self.segment(entry)?;
+        let mut window = Window::default();
+        let mut clear = clear;
+        let mut at = 0;
+        while at < entry.info.parts {
+            let batch = segment.parts(at, PART_BATCH.min(entry.info.parts - at))?;
+            for part in &batch {
+                let state = states.of(at);
+                at += 1;
+                if !served(state, false) {
+                    continue;
+                }
+                let skipped = if clear.source == part.source {
+                    clear.offset.saturating_sub(part.offset)
+                } else {
+                    0
+                };
+                if skipped >= part.text.len() as u64 {
+                    continue;
+                }
+                let following = self.following(snapshot, number, at, part, Matcher::LONGEST)?;
+                let before = found.total;
+                let end = find_in_part(
+                    &mut segment,
+                    &mut window,
+                    part,
+                    skipped as u32,
+                    &following,
+                    matcher,
+                    |offset, length| {
+                        found.total += 1;
+                        let here = Cursor {
+                            source: part.source,
+                            offset: part.offset + u64::from(offset - part.text.start),
+                        };
+                        found.earliest.get_or_insert(here);
+                        // One more than the limit tells where to continue.
+                        if here >= from && found.places.len() <= limit {
+                            found.places.push(Place {
+                                at: here,
+                                part: part.clone(),
+                                next_part: at,
+                                offset,
+                                length,
+                            });
+                        }
+                    },
+                )?;
+                clear = Cursor {
+                    source: part.source,
+                    offset: part.offset + u64::from(end - part.text.start),
+                };
+                found.clear = Some(clear);
+                if found.total > before && found.last != Some(part.source) {
+                    found.sources += 1;
+                    found.last = Some(part.source);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Up to `length` bytes of the same source after `part`, wherever they are
+    /// stored. The next part is part `at` of segment `number`, or the first of
+    /// the next segment.
+    fn following(
+        &self,
+        snapshot: &Snapshot,
+        number: usize,
+        mut at: u32,
+        part: &Part,
+        length: u32,
+    ) -> Result<Vec<u8>, CorpusError> {
+        let mut text = Vec::new();
+        let mut offset = part_end(part);
+        for entry in snapshot.manifest.segments.iter().skip(number) {
+            let mut segment = None;
+            while at < entry.info.parts {
+                let left = length - text.len() as u32;
+                if left == 0 || offset >= part.total {
+                    return Ok(text);
+                }
+                let segment = match &mut segment {
+                    Some(open) => open,
+                    closed => closed.insert(self.segment(entry)?),
+                };
+                let next = one(segment.parts(at, 1)?)?;
+                if next.source != part.source || next.offset != offset {
+                    return Ok(text);
+                }
+                let end = next.text.start.saturating_add(left).min(next.text.end);
+                text.extend(segment.text_bytes(next.text.start..end)?);
+                offset = part_end(&next);
+                at += 1;
+            }
+            at = 0;
+        }
+        Ok(text)
+    }
+
+    /// The occurrence and up to `context` bytes on each side of it.
+    fn surroundings(
+        &self,
+        snapshot: &Snapshot,
+        number: usize,
+        segment: &mut Segment<'_>,
+        place: &Place,
+        context: usize,
+    ) -> Result<String, CorpusError> {
+        let part = &place.part;
+        let context = u32::try_from(context).unwrap_or(u32::MAX);
+        let start = place.offset.saturating_sub(context).max(part.text.start);
+        let end = place
+            .offset
+            .saturating_add(place.length)
+            .saturating_add(context);
+        let mut text = segment.text_bytes(start..end.min(part.text.end))?;
+        if end > part.text.end {
+            let missing = end - part.text.end;
+            text.extend(self.following(snapshot, number, place.next_part, part, missing)?);
+        }
+        Ok(whole_characters(&text).1)
     }
 
     /// List sources in order, at most `limit`, from the source `from`.
@@ -521,9 +646,24 @@ fn whole_characters(bytes: &[u8]) -> (usize, String) {
 struct Found {
     total: u64,
     sources: u64,
-    first: Option<u64>,
+    /// The first occurrence.
+    earliest: Option<Cursor>,
+    /// The source of the last occurrence.
     last: Option<u64>,
-    places: Vec<(Cursor, Part, u32, u32)>,
+    /// Where the search stopped: the end of the text, or of an occurrence that
+    /// goes past it.
+    clear: Option<Cursor>,
+    places: Vec<Place>,
+}
+
+/// An occurrence and where it is stored.
+struct Place {
+    at: Cursor,
+    part: Part,
+    /// Number of the part after `part`.
+    next_part: u32,
+    offset: u32,
+    length: u32,
 }
 
 /// Consecutive decrypted text, moved forward by a scan.
@@ -556,20 +696,29 @@ impl Window {
     }
 }
 
-/// Call `each` with the place and length of every occurrence in one part.
+/// Call `each` with the place and length of every occurrence that starts in one
+/// part, after its first `skipped` bytes. It may end in the `following` text of
+/// the source. Returns where the search stopped, which may be past the part.
 fn find_in_part(
     segment: &mut Segment<'_>,
     window: &mut Window,
     part: &Part,
+    skipped: u32,
+    following: &[u8],
     matcher: &Matcher<'_>,
     mut each: impl FnMut(u32, u32),
-) -> Result<(), CorpusError> {
-    let mut at = part.text.start;
+) -> Result<u32, CorpusError> {
+    let mut at = part.text.start + skipped;
     while at < part.text.end {
         let end = at.saturating_add(SCAN_BYTES).min(part.text.end);
         // An occurrence that starts in this piece may end in the next one.
-        let reach = end.saturating_add(Matcher::LONGEST).min(part.text.end);
-        let text = window.cover(segment, at..reach)?;
+        let reach = end.saturating_add(Matcher::LONGEST);
+        let mut text = window.cover(segment, at..reach.min(part.text.end))?;
+        let joined;
+        if reach > part.text.end && !following.is_empty() {
+            joined = [text, following].concat();
+            text = &joined;
+        }
         let mut from = 0;
         while let Some((start, length)) = matcher.next(text, from) {
             if at + start as u32 >= end {
@@ -580,23 +729,7 @@ fn find_in_part(
         }
         at = end.max(at + from as u32);
     }
-    Ok(())
-}
-
-fn surroundings(
-    segment: &mut Segment<'_>,
-    part: &Part,
-    offset: u32,
-    length: u32,
-    context: usize,
-) -> Result<String, CorpusError> {
-    let context = u32::try_from(context).unwrap_or(u32::MAX);
-    let start = offset.saturating_sub(context).max(part.text.start);
-    let end = offset
-        .saturating_add(length)
-        .saturating_add(context)
-        .min(part.text.end);
-    Ok(whole_characters(&segment.text_bytes(start..end)?).1)
+    Ok(at)
 }
 
 /// Looks for one text, exactly or without regard to case and line breaks.

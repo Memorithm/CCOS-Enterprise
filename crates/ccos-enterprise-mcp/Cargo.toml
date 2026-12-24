@@ -22,8 +22,6 @@ ccos-enterprise-auth = { path = "../ccos-enterprise-auth", features = ["token-au
 ccos-enterprise-decision-service = { path = "../ccos-enterprise-decision-service" }
 ccos-enterprise-qpages = { path = "../ccos-enterprise-qpages" }
 ccos-enterprise-store = { path = "../ccos-enterprise-store" }
-# Used by the `ccos-enterprise` operator command only; the served front door never backs up.
-ccos-enterprise-backup = { path = "../ccos-enterprise-backup" }
 ccos-enterprise-execution = { path = "../ccos-enterprise-execution" }
 ccos-enterprise-skills = { path = "../ccos-enterprise-skills" }
 ccos-enterprise-skills-audit = { path = "../ccos-enterprise-skills-audit" }
@@ -44,10 +42,12 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# Used by the `ccos-enterprise` operator command only, to reach the model that `ask` uses.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+zeroize = "1.8"
 
 [dev-dependencies]
 ccos-enterprise-knowledge = { path = "../ccos-enterprise-knowledge" }
-zeroize = "1.8"
 # The scenario constructors live behind `test-fixtures` because one of them
 # asserts an identity nobody proved. Enabled here, in dev-dependencies only,
 # so the tests can drive the gates while the shipped build cannot mint an

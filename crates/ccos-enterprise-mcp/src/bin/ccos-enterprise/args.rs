@@ -1,11 +1,14 @@
 //! Minimal strict argument parsing: unknown, repeated and valueless flags fail.
+//! Only the flags in [`REPEATABLE`] may be given several times.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+const REPEATABLE: &[&str] = &["converter"];
+
 #[derive(Debug, Default)]
 pub struct Args {
-    values: BTreeMap<String, String>,
+    values: BTreeMap<String, Vec<String>>,
     switches: BTreeSet<String>,
     pub positional: Vec<String>,
 }
@@ -26,7 +29,9 @@ impl Args {
                     .next()
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
                     .ok_or_else(|| format!("--{flag} requires a value"))?;
-                parsed.values.insert(flag.to_string(), value).is_none()
+                let values = parsed.values.entry(flag.to_string()).or_default();
+                values.push(value);
+                values.len() == 1 || REPEATABLE.contains(&flag)
             } else {
                 return Err(format!("unknown option --{flag}"));
             };
@@ -38,7 +43,26 @@ impl Args {
     }
 
     pub fn get(&self, flag: &str) -> Option<&str> {
-        self.values.get(flag).map(String::as_str)
+        self.all(flag).next()
+    }
+
+    pub fn all(&self, flag: &str) -> impl Iterator<Item = &str> {
+        self.values
+            .get(flag)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// A number, or `default` when the option is absent.
+    pub fn number(&self, flag: &str, default: u64) -> Result<u64, String> {
+        self.get(flag).map_or(Ok(default), |value| {
+            value
+                .parse()
+                .ok()
+                .filter(|number| *number > 0)
+                .ok_or_else(|| format!("--{flag} must be a positive integer"))
+        })
     }
 
     pub fn required(&self, flag: &str) -> Result<&str, String> {

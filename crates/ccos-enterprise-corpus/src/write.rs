@@ -16,7 +16,9 @@ use ccos_enterprise_envelope::EnvelopeCipher;
 use sha2::{Digest, Sha256};
 
 use crate::container::ContainerWriter;
-use crate::manifest::{sync_directory, Manifest, Review, SegmentEntry, State, Trust, SEGMENTS};
+use crate::manifest::{
+    sync_directory, Manifest, Review, SegmentEntry, State, Trust, MANIFEST, MANIFEST_COPY, SEGMENTS,
+};
 use crate::segment::{Part, SegmentBuilder, SegmentInfo, SourceMeta, MAX_SOURCES};
 use crate::text::Outline;
 use crate::{Corpus, CorpusError, Loaded, Snapshot, MAX_NAME_BYTES};
@@ -215,6 +217,18 @@ impl Writer {
     /// Read access to the same corpus.
     pub fn corpus(&self) -> &Corpus {
         &self.corpus
+    }
+
+    /// Every file that makes up the corpus now, relative to its root. They stay
+    /// as they are while this writer is open and unused.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut paths = vec![PathBuf::from(MANIFEST), PathBuf::from(MANIFEST_COPY)];
+        paths.extend(
+            files(&self.current.manifest)
+                .into_iter()
+                .map(|name| Path::new(SEGMENTS).join(name)),
+        );
+        paths
     }
 
     /// Text per new segment, from 64 KiB to 256 MiB. Building one needs a few

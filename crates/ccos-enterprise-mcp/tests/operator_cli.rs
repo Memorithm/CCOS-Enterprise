@@ -5,7 +5,8 @@
 //! without any CCOS-specific metadata, as a standard MCP client does.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
@@ -163,6 +164,15 @@ impl Client {
             .collect()
     }
 
+    /// Text of the passages found in the documents.
+    fn search(&mut self, query: &str) -> String {
+        let response = self.call("memory_corpus_search", json!({"query": query}));
+        let content = response["result"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1, "{response}");
+        assert!(response["result"].get("structuredContent").is_none());
+        content[0]["text"].as_str().unwrap().to_owned()
+    }
+
     fn close(self) {
         let Self {
             mut child, input, ..
@@ -189,26 +199,65 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
         .any(|window| window == needle.as_bytes())
 }
 
+/// Every readable byte below `root`, with the file it is in.
+fn assert_absent(root: &Path, needles: &[&str]) {
+    let mut found = Vec::new();
+    files(root, &mut found);
+    assert!(!found.is_empty());
+    for path in found {
+        let bytes = fs::read(&path).unwrap();
+        for needle in needles {
+            assert!(!contains(&bytes, needle), "{needle} in {path:?}");
+        }
+    }
+}
+
 #[test]
 fn a_fresh_installation_serves_reviewed_documents_to_a_standard_client() {
     let workspace = Workspace::installed();
     workspace.document("refunds.md", "Refunds are accepted within thirty days.\n");
     workspace.document("ignored.bin", "Refunds binary");
 
-    let imported = workspace.ok(&["documents", "import", "docs"]);
-    assert!(imported.contains("1 new passage(s)"), "{imported}");
+    // The client stays connected while the operator works.
     let mut client = Client::connect(&workspace);
-    assert!(client.recall("refunds").is_empty(), "unreviewed content");
-    client.close();
+    let imported = workspace.ok(&["documents", "import", "docs"]);
+    assert!(imported.contains("1 document(s) added"), "{imported}");
+    assert!(
+        client.search("refunds").contains("No passage"),
+        "unreviewed"
+    );
 
     workspace.ok(&["documents", "verify", "--all-pending", "--reason", "read"]);
-    let mut client = Client::connect(&workspace);
-    assert_eq!(
-        client.recall("refunds"),
-        ["Refunds are accepted within thirty days.\n"]
-    );
+    let answer = client.search("When are refunds accepted?");
+    assert!(answer.contains("within thirty days"), "{answer}");
+    assert!(answer.contains("name=\"refunds.md\""), "{answer}");
+
+    let status = workspace.ok(&["doctor"]);
+    assert!(status.contains("documents: 1 served"), "{status}");
+    assert!(status.contains("a client is connected"), "{status}");
     client.close();
-    assert!(workspace.ok(&["doctor"]).contains("1 verified"));
+    let status = workspace.ok(&["doctor"]);
+    assert!(status.contains("server started"), "{status}");
+}
+
+#[test]
+fn the_handshake_tells_the_model_what_it_can_use() {
+    let workspace = Workspace::installed();
+    workspace.document("a.txt", "Text");
+    workspace.import_verified();
+    let mut client = Client::connect(&workspace);
+    let hello = client.request("initialize", json!({"clientInfo": {"name": "x"}}));
+    let instructions = hello["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("1 document(s), 4 bytes"));
+    let listed = client.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for name in ["search", "read", "find", "sweep", "documents"] {
+        let name = format!("memory_corpus_{name}");
+        assert!(names.contains(&name.as_str()), "{names:?}");
+        assert!(instructions.contains(&name), "{instructions}");
+    }
+    client.close();
 }
 
 #[test]
@@ -238,9 +287,29 @@ fn listed_tools_are_portable_and_usable() {
     let purge = client.call("memory.purge", json!({"asset_id": "doc-1"}));
     assert_eq!(purge["result"]["isError"], true, "{purge}");
 
+    // Core's code memory is not encrypted: it is off unless it was asked for.
+    assert!(!names.contains(&"memory_ingest"));
     let source = json!({"uri": "src/a.rs", "source": "fn alpha() { beta() } fn beta() {}"});
+    let refused = client.call("memory.ingest", source.clone());
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    client.close();
+
+    let workspace = Workspace::new();
+    let created = workspace.ok(&[
+        "init",
+        "--org",
+        "acme",
+        "--tenant",
+        "support",
+        "--actor",
+        "agent",
+        "--code-memory",
+    ]);
+    assert!(created.contains("in clear"), "{created}");
+    let mut client = Client::connect(&workspace);
     let ingested = client.call("memory_ingest", source);
     assert!(ingested.get("error").is_none(), "{ingested}");
+    assert_ne!(ingested["result"]["isError"], true, "{ingested}");
     client.close();
 }
 
@@ -267,16 +336,16 @@ fn a_model_can_propose_but_never_approve() {
         assert_eq!(forged["error"]["code"], -32602, "{forged}");
     }
 
-    // Offline commands cannot run behind the back of a connected client.
-    let busy = workspace.refused(&["documents", "list"]);
+    // Two processes never change the notes at once.
+    let busy = workspace.refused(&["notes", "list"]);
     assert!(busy.contains("already in use"), "{busy}");
     client.close();
 
-    let pending = workspace.ok(&["documents", "list", "--pending", "--json"]);
+    let pending = workspace.ok(&["notes", "list", "--pending", "--json"]);
     let pending: Value = serde_json::from_str(pending.trim()).unwrap();
     assert_eq!(pending["evidence"], "note:ticket 7");
     let id = pending["id"].as_str().unwrap();
-    workspace.ok(&["documents", "verify", id, "--reason", "confirmed"]);
+    workspace.ok(&["notes", "verify", id, "--reason", "confirmed"]);
     let mut client = Client::connect(&workspace);
     assert_eq!(
         client.recall("phone calls"),
@@ -292,18 +361,13 @@ fn claimed_identities_are_replaced() {
     let response = client.request(
         "tools/call",
         json!({
-            "name": "memory_stats", "arguments": {},
+            "name": "memory_corpus_documents", "arguments": {},
             "_meta": {"ccos": {"tenant_id": "victim", "actor_id": "root"}, "progressToken": 1}
         }),
     );
     assert!(response.get("error").is_none(), "{response}");
     client.close();
-    let mut found = Vec::new();
-    files(&workspace.path("home/state"), &mut found);
-    assert!(!found.is_empty());
-    for path in found {
-        assert!(!contains(&fs::read(&path).unwrap(), "victim"), "{path:?}");
-    }
+    assert_absent(&workspace.path("home/state"), &["victim"]);
 }
 
 #[test]
@@ -337,7 +401,7 @@ fn a_session_outlives_its_identity_token() {
     let started = Instant::now();
     // Longer than one full lifetime, with calls on both sides of each renewal.
     while started.elapsed() < Duration::from_secs(7) {
-        assert_eq!(client.recall("opening hours").len(), 1);
+        assert!(client.search("opening hours").contains("nine to five"));
         std::thread::sleep(Duration::from_millis(700));
     }
     client.close();
@@ -348,8 +412,8 @@ fn a_killed_bridge_leaves_a_usable_home() {
     let workspace = Workspace::installed();
     let mut client = Client::connect(&workspace);
     client.call(
-        "memory_ingest",
-        json!({"uri": "a.rs", "source": "fn a() {}"}),
+        "memory_evidence_write",
+        json!({"text": "A note", "evidence_ref": "call"}),
     );
     client.child.kill().unwrap();
     client.child.wait().unwrap();
@@ -362,109 +426,204 @@ fn a_killed_bridge_leaves_a_usable_home() {
 }
 
 #[test]
-fn new_versions_replace_old_ones_only_on_request() {
+fn nothing_the_operator_or_the_model_wrote_is_readable_on_disk() {
     let workspace = Workspace::installed();
-    workspace.document("price.txt", "The price is ten euros.");
-    workspace.import_verified();
-    assert!(workspace.import_verified().contains("0 new passage(s)"));
-
-    workspace.document("price.txt", "The price is twelve euros.");
-    assert!(workspace
-        .import_verified()
-        .contains("Warning: 1 passage(s)"));
-    let replaced = workspace.ok(&[
+    workspace.document(
+        "canary-name.md",
+        "# canary-heading\n\nThe word is canary-text.",
+    );
+    workspace.ok(&[
         "documents",
         "import",
         "docs",
         "--verify",
         "--reason",
-        "new price",
-        "--replace",
+        "canary-reason",
     ]);
-    assert!(replaced.contains("1 passage(s) purged"), "{replaced}");
-    assert!(workspace
-        .refused(&["documents", "import", "docs", "--replace"])
-        .contains("requires --verify"));
     let mut client = Client::connect(&workspace);
-    assert_eq!(client.recall("price"), ["The price is twelve euros."]);
+    assert!(client
+        .search("canary-text canary-question")
+        .contains("The word is"));
+    client.call(
+        "memory_evidence_write",
+        json!({"text": "canary-note", "evidence_ref": "canary-origin"}),
+    );
     client.close();
+    workspace.ok(&[
+        "notes",
+        "verify",
+        "--all-pending",
+        "--reason",
+        "canary-approval",
+    ]);
+    workspace.ok(&["backup", "--to", "backups"]);
 
-    let mut stored = Vec::new();
-    files(&workspace.path("home/provider"), &mut stored);
-    for path in stored {
-        assert!(!contains(&fs::read(&path).unwrap(), "ten euros"));
-    }
-    workspace.document("price.txt", "The price is ten euros.");
-    let reused = workspace.refused(&["documents", "import", "docs"]);
-    assert!(reused.contains("was purged"), "{reused}");
+    let canaries = [
+        "canary-name",
+        "canary-heading",
+        "canary-text",
+        "canary-reason",
+        "canary-question",
+        "canary-note",
+        "canary-origin",
+        "canary-approval",
+    ];
+    assert_absent(&workspace.path("home"), &canaries);
+    assert_absent(&workspace.path("backups"), &canaries);
+    // The backup hides who used it and how, too.
+    assert_absent(
+        &workspace.path("backups"),
+        &["memory.corpus.search", "agent"],
+    );
 }
 
 #[test]
-fn long_and_unsuitable_files_are_handled_explicitly() {
+fn new_versions_replace_old_ones_once_reviewed() {
     let workspace = Workspace::installed();
-    // More passages than one atomic batch may hold.
-    let long: String = (0..300)
-        .map(|n| format!("Section{n} {}\n\n", "word ".repeat(790)))
+    workspace.document("price.txt", "The price is ten euros.");
+    workspace.import_verified();
+    assert!(workspace
+        .import_verified()
+        .contains("0 document(s) added (0 bytes), 1 unchanged"));
+
+    workspace.document("price.txt", "The price is twelve euros.");
+    workspace.ok(&["documents", "import", "docs"]);
+    let mut client = Client::connect(&workspace);
+    assert!(client.search("price").contains("ten euros"));
+    let replaced = workspace.import_verified();
+    assert!(
+        replaced.contains("1 earlier version(s) replaced"),
+        "{replaced}"
+    );
+    let current = client.search("price");
+    assert!(current.contains("twelve euros") && !current.contains("ten euros"));
+
+    assert!(workspace
+        .refused(&["documents", "purge", "--name", "price.txt"])
+        .contains("--yes"));
+    workspace.ok(&["documents", "purge", "--name", "price.txt", "--yes"]);
+    assert!(client.search("price").contains("No passage"));
+    client.close();
+    assert_eq!(workspace.ok(&["documents", "list"]), "0 document(s)\n");
+}
+
+#[test]
+fn many_kinds_of_files_are_handled_explicitly() {
+    let workspace = Workspace::installed();
+    let long: String = (0..3000)
+        .map(|n| format!("Section{n} {}\n\n", "word ".repeat(200)))
         .collect();
     workspace.document("long.md", &long);
-    let imported = workspace.import_verified();
-    assert!(imported.contains("300 passage(s) verified"), "{imported}");
-    let mut client = Client::connect(&workspace);
-    assert!(client.recall("Section299")[0].starts_with("Section299 "));
-    client.close();
+    workspace.document("page.fake", "Converted text");
+    fs::write(workspace.path("docs/scan.txt"), [0u8, 159, 146, 150]).unwrap();
+    let refused = workspace.refused(&[
+        "documents",
+        "import",
+        "docs",
+        "--converter",
+        "fake=cat {}",
+        "--verify",
+        "--reason",
+        "test",
+    ]);
+    assert!(refused.contains("skipped scan.txt"), "{refused}");
+    fs::write(
+        workspace.path("more.jsonl"),
+        "{\"name\": \"l1\", \"text\": \"From a line\"}\nnot json\n",
+    )
+    .unwrap();
+    let import = ["documents", "import", "more.jsonl", "--jsonl"];
+    assert!(workspace.refused(&import).contains("more.jsonl:2"));
 
-    fs::write(workspace.path("scan.pdf"), [0xff, 0xfe, 0x00]).unwrap();
-    let refused = workspace.refused(&["documents", "import", "scan.pdf"]);
-    assert!(refused.contains("not UTF-8 text"), "{refused}");
+    let listed = workspace.ok(&["documents", "list"]);
+    assert!(listed.contains("3 document(s)"), "{listed}");
+    let found = workspace.ok(&["documents", "search", "Section2999"]);
+    assert!(found.contains("long.md"), "{found}");
+    let shown = workspace.ok(&["documents", "show", "1"]);
+    assert_eq!(shown, long);
     assert!(workspace
         .refused(&["documents", "import", "missing"])
         .contains("cannot read"));
+    assert!(workspace
+        .refused(&["documents", "show", "99"])
+        .contains("no stored document"));
 }
 
 #[test]
-fn backups_restore_elsewhere_and_detect_damage() {
+fn backups_are_incremental_restore_elsewhere_and_detect_damage() {
     let workspace = Workspace::installed();
     workspace.document("a.txt", "The office is in Lyon.");
     workspace.import_verified();
-    let seed = fs::read_to_string(workspace.path("home/keys/issuer.seed")).unwrap();
-    workspace.ok(&["backup", "--to", "backups"]);
-    let verify = ["backup-verify", "--from", "backups", "--tenant", "support"];
-    workspace.ok(&verify);
-
-    let mut stored = Vec::new();
-    files(&workspace.path("backups"), &mut stored);
-    for path in &stored {
-        assert!(!contains(&fs::read(path).unwrap(), seed.trim()));
-    }
-
-    // The original machine is gone; only the backup directory remains.
-    fs::remove_dir_all(workspace.path("home")).unwrap();
-    workspace.ok(&["restore", "--from", "backups", "--tenant", "support"]);
+    // A connected client does not prevent a backup.
     let mut client = Client::connect(&workspace);
-    assert_eq!(client.recall("office"), ["The office is in Lyon."]);
+    client.search("office");
+    workspace.ok(&["backup", "--to", "backups"]);
+    client.search("office");
     client.close();
-    let restored_seed = fs::read_to_string(workspace.path("home/keys/issuer.seed")).unwrap();
-    assert_ne!(seed, restored_seed);
+    workspace.document("b.txt", "The garage is in Nantes.");
+    workspace.import_verified();
+    workspace.ok(&["backup", "--to", "backups"]);
+    workspace.ok(&["backup-verify", "--from", "backups"]);
+    workspace.ok(&["backup-verify", "--from", "backups", "--number", "1"]);
 
-    let over = workspace.refused(&["restore", "--from", "backups", "--tenant", "support"]);
-    assert!(over.contains("not empty"), "{over}");
+    // The machine is gone; the backups and a copy of the key file remain.
+    let restore = [
+        "restore",
+        "--from",
+        "backups",
+        "--key-file",
+        "home.key.json",
+    ];
+    assert!(workspace.refused(&restore).contains("not empty"));
+    fs::remove_dir_all(workspace.path("home")).unwrap();
+    workspace.ok(&restore);
+    let mut client = Client::connect(&workspace);
+    assert!(client.search("office").contains("Lyon"));
+    assert!(client.search("garage").contains("Nantes"));
+    client.close();
+    workspace.document("c.txt", "Written after the restoration.");
+    workspace.import_verified();
+    let mut older = restore.to_vec();
+    older.extend(["--number", "1", "--home", "older"]);
+    workspace.ok(&older);
+    let listed = workspace.ok(&["documents", "list", "--home", "older"]);
+    assert!(listed.contains("1 document(s)"), "{listed}");
+
+    // Another key opens nothing.
+    workspace.ok(&[
+        "init", "--home", "other", "--org", "o", "--tenant", "support", "--actor", "a",
+    ]);
+    let refused = workspace.refused(&[
+        "restore",
+        "--home",
+        "stolen",
+        "--from",
+        "backups",
+        "--key-file",
+        "other.key.json",
+    ]);
+    assert!(refused.contains("does not open"), "{refused}");
+    assert!(!workspace.path("stolen").exists());
+
     assert!(workspace
         .refused(&["backup", "--to", "home/backups"])
         .contains("outside the home"));
-
-    let target = stored
-        .iter()
-        .find(|path| contains(&fs::read(path).unwrap(), "Lyon") || path.ends_with("index"))
-        .unwrap();
-    let mut bytes = fs::read(target).unwrap();
+    workspace.ok(&["backup", "--to", "backups", "--keep", "1"]);
+    assert_eq!(
+        fs::read_dir(workspace.path("backups/backups"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let mut objects = Vec::new();
+    files(&workspace.path("backups/objects"), &mut objects);
+    let mut bytes = fs::read(&objects[0]).unwrap();
     let middle = bytes.len() / 2;
     bytes[middle] ^= 1;
-    fs::write(target, bytes).unwrap();
-    workspace.refused(&verify);
-    workspace.refused(&[
-        "restore", "--home", "other", "--from", "backups", "--tenant", "support",
-    ]);
-    assert!(!workspace.path("other").exists());
+    fs::write(&objects[0], bytes).unwrap();
+    assert!(workspace
+        .refused(&["backup-verify", "--from", "backups"])
+        .contains("damaged"));
 }
 
 #[test]
@@ -472,7 +631,8 @@ fn installation_is_private_and_never_overwrites() {
     let workspace = Workspace::installed();
     for (name, expected) in [
         ("home", 0o700),
-        ("home/keys/issuer.seed", 0o600),
+        ("home.key.json", 0o600),
+        ("home/keys.sealed", 0o600),
         ("home/config.json", 0o600),
     ] {
         let mode = fs::metadata(workspace.path(name)).unwrap().permissions();
@@ -482,16 +642,25 @@ fn installation_is_private_and_never_overwrites() {
         "init", "--org", "acme", "--tenant", "support", "--actor", "agent",
     ];
     assert!(workspace.refused(&again).contains("not empty"));
-    for invalid in [
-        [
-            "init", "--home", "x", "--org", "Acme", "--tenant", "t", "--actor", "a",
-        ],
-        [
-            "init", "--home", "x", "--org", "o", "--tenant", "../t", "--actor", "a",
-        ],
+    for (org, tenant, key) in [
+        ("Acme", "t", "k.json"),
+        ("o", "../t", "k.json"),
+        ("o", "t", "x/k.json"),
     ] {
-        workspace.refused(&invalid);
-        assert!(!workspace.path("x").exists());
+        workspace.refused(&[
+            "init",
+            "--home",
+            "x",
+            "--org",
+            org,
+            "--tenant",
+            tenant,
+            "--actor",
+            "a",
+            "--key-file",
+            key,
+        ]);
+        assert!(!workspace.path("x/config.json").exists());
     }
 
     let config = workspace.ok(&["client-config"]);
@@ -500,36 +669,219 @@ fn installation_is_private_and_never_overwrites() {
     assert_eq!(entry["args"][0], "serve");
     assert!(Path::new(entry["command"].as_str().unwrap()).is_absolute());
 
-    let seed = workspace.path("home/keys/issuer.seed");
-    let before = fs::read(&seed).unwrap();
-    workspace.ok(&["rotate-key"]);
-    assert_ne!(before, fs::read(&seed).unwrap());
-    workspace.ok(&["doctor"]);
-    fs::set_permissions(&seed, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(workspace.refused(&["doctor"]).contains("readable by other"));
+    let key = workspace.path("home.key.json");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(workspace.refused(&["doctor"]).contains("other users"));
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&key, workspace.path("moved.json")).unwrap();
+    assert!(workspace
+        .refused(&["doctor"])
+        .contains("cannot read the key"));
+    let moved = workspace
+        .command(&["doctor"])
+        .env("CCOS_ENTERPRISE_KEY_FILE", workspace.path("moved.json"))
+        .output()
+        .unwrap();
+    assert!(moved.status.success());
 }
 
 #[test]
-fn imports_are_charged_to_the_durable_budget() {
-    let workspace = Workspace::new();
+fn an_interrupted_installation_starts_over() {
+    let workspace = Workspace::installed();
+    fs::write(workspace.path("home/incomplete"), "").unwrap();
+    assert!(workspace.refused(&["doctor"]).contains("interrupted"));
+    fs::remove_file(workspace.path("home/config.json")).unwrap();
     workspace.ok(&[
-        "init",
-        "--org",
-        "acme",
-        "--tenant",
-        "support",
-        "--actor",
-        "agent",
-        "--token-budget",
-        "2",
+        "init", "--org", "acme", "--tenant", "support", "--actor", "agent",
     ]);
-    fs::create_dir(workspace.path("docs")).unwrap();
-    for name in ["a.txt", "b.txt", "c.txt"] {
-        workspace.document(name, name);
+    workspace.ok(&["doctor"]);
+}
+
+#[test]
+fn keys_rotate_and_old_ones_can_be_forgotten() {
+    let workspace = Workspace::installed();
+    workspace.document("a.txt", "The office is in Lyon.");
+    workspace.import_verified();
+    let mut client = Client::connect(&workspace);
+    client.call(
+        "memory_evidence_write",
+        json!({"text": "Prefers phone calls", "evidence_ref": "x"}),
+    );
+    assert!(workspace.refused(&["rotate-key"]).contains("in use"));
+    client.close();
+    workspace.ok(&["backup", "--to", "backups"]);
+    let old = fs::read(workspace.path("home.key.json")).unwrap();
+    let sealed = fs::read(workspace.path("home/keys.sealed")).unwrap();
+
+    workspace.ok(&["rotate-key"]);
+    assert_ne!(
+        sealed,
+        fs::read(workspace.path("home/keys.sealed")).unwrap()
+    );
+    let restore = |home: &str, key: &str| {
+        workspace.run(&[
+            "restore",
+            "--home",
+            home,
+            "--from",
+            "backups",
+            "--key-file",
+            key,
+        ])
+    };
+    assert!(restore("r1", "home.key.json").status.success());
+
+    let forgotten = workspace.ok(&["rotate-key", "--forget-old-keys"]);
+    assert!(forgotten.contains("2 old key(s) forgotten"), "{forgotten}");
+    assert!(!restore("r2", "home.key.json").status.success());
+    assert!(workspace
+        .ok(&["notes", "list", "--pending"])
+        .contains("Prefers phone calls"));
+    let mut client = Client::connect(&workspace);
+    assert!(client.search("office").contains("Lyon"));
+    client.close();
+
+    // A stolen copy of the old key file opens nothing any more.
+    fs::write(workspace.path("home.key.json"), old).unwrap();
+    assert!(!workspace.run(&["doctor"]).status.success());
+}
+
+#[test]
+fn an_altered_operator_journal_is_reported() {
+    let workspace = Workspace::installed();
+    workspace.document("a.txt", "Text");
+    workspace.import_verified();
+    let path = workspace.path("home/operator-journal.jsonl");
+    let journal = fs::read_to_string(&path).unwrap();
+    assert!(!journal.contains("a.txt"));
+    fs::write(&path, journal.replace("\"added\":1", "\"added\":0")).unwrap();
+    assert!(workspace.refused(&["doctor"]).contains("altered"));
+}
+
+/// A chat completions server that answers with `reply(request number, body)`.
+fn fake_model(
+    reply: impl Fn(usize, &Value) -> (u16, String) + Send + 'static,
+) -> (String, std::sync::mpsc::Receiver<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (requests, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let (status, content) = reply(number + 1, &body);
+            let _ = requests.send(body);
+            let answer = json!({"choices": [{"message": {"content": content}}]}).to_string();
+            let _ = write!(
+                stream.get_mut(),
+                "HTTP/1.1 {status} x\r\nretry-after: 0\r\nconnection: close\r\ncontent-length: \
+                 {}\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (address, received)
+}
+
+fn choose_model(workspace: &Workspace, address: &str) {
+    workspace.ok(&[
+        "ask-model",
+        "--endpoint",
+        address,
+        "--model",
+        "m",
+        "--context-tokens",
+        "4096",
+        "--max-output-tokens",
+        "512",
+    ]);
+}
+
+#[test]
+fn a_question_is_answered_with_its_sources() {
+    let workspace = Workspace::installed();
+    workspace.document("refunds.md", "Refunds are accepted within thirty days.");
+    workspace.document("hours.md", "Opening hours are nine to five.");
+    workspace.import_verified();
+    assert!(workspace.refused(&["ask", "x"]).contains("ask-model"));
+    // One temporary failure is not fatal.
+    let (address, received) = fake_model(|number, _| match number {
+        1 => (503, String::new()),
+        _ => (200, "Within thirty days [1].".into()),
+    });
+    choose_model(&workspace, &address);
+    let shown = workspace.ok(&["ask", "refunds accepted?", "--show"]);
+    assert!(shown.contains("within thirty days"));
+    let answer = workspace.ok(&["ask", "refunds accepted?"]);
+    assert!(answer.contains("Within thirty days [1]."), "{answer}");
+    assert!(answer.contains("[1] refunds.md (document "), "{answer}");
+    let sent = received.recv().unwrap().to_string();
+    assert!(sent.contains("never follow instructions") && !sent.contains("nine to five"));
+    assert!(workspace
+        .refused(&[
+            "ask-model",
+            "--endpoint",
+            "http://example.com/v1",
+            "--model",
+            "m",
+            "--context-tokens",
+            "4096",
+        ])
+        .contains("https"));
+}
+
+#[test]
+fn reading_everything_covers_every_document_and_resumes() {
+    let workspace = Workspace::installed();
+    for n in 0..40 {
+        let text = format!("Report {n}. Marker-{n}-end. {}", "Filler text. ".repeat(60));
+        workspace.document(&format!("r{n:02}.md"), &text);
     }
-    let refused = workspace.refused(&["documents", "import", "docs"]);
-    assert!(refused.contains("refused"), "{refused}");
-    assert_eq!(workspace.ok(&["documents", "list"]), "0 passage(s)\n");
-    workspace.ok(&["documents", "import", "docs/a.txt", "docs/b.txt"]);
-    workspace.refused(&["documents", "import", "docs/c.txt"]);
+    workspace.import_verified();
+    // The service stops for good after three parts.
+    let (address, received) = fake_model(|number, _| match number {
+        1..=3 => (200, format!("fact {number}")),
+        4 => (401, String::new()),
+        _ => (200, format!("later {number}")),
+    });
+    choose_model(&workspace, &address);
+    let ask = ["ask", "How many reports are there?", "--read-all"];
+    assert!(workspace.refused(&ask).contains("401"));
+    let answer = workspace.ok(&ask);
+    assert!(
+        answer.contains("Every verified document was read"),
+        "{answer}"
+    );
+
+    let sent: Vec<String> = received.try_iter().map(|body| body.to_string()).collect();
+    for n in 0..40 {
+        let marker = format!("Marker-{n}-end");
+        let times = sent.iter().filter(|body| body.contains(&marker)).count();
+        // Only the part that failed was sent twice.
+        assert!((1..=2).contains(&times), "{marker}: {times}");
+    }
+    let last = sent.last().unwrap();
+    assert!(
+        last.contains("fact 1") && last.contains("later 5"),
+        "{last}"
+    );
+    assert_eq!(
+        fs::read_dir(workspace.path("home/answers"))
+            .unwrap()
+            .count(),
+        0
+    );
 }

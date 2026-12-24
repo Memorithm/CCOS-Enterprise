@@ -4,7 +4,7 @@
 //! ## Security contract enforced by this tool
 //!
 //! - **No default signing key.** The seed comes from `CCOS_ISSUER_SEED_HEX`
-//!   (64 hex characters) or the `--seed` flag; absent both, a fresh key is
+//!   (64 hex characters) or a private `--seed-file`; absent both, a fresh key is
 //!   drawn from the operating system CSPRNG. A deterministic, publicly-known
 //!   default would let anyone forge identity tokens for every deployment
 //!   provisioned with it.
@@ -18,8 +18,8 @@
 //! - **No panics on hostile input.** Malformed flags, oversized identifiers
 //!   and bad hex are diagnostics with a non-zero exit, never an abort.
 
-use std::fs::{OpenOptions, Permissions};
-use std::io::Write;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,8 +43,8 @@ flags:
   --out PATH           environment file to write (default: ./ccos-enterprise.env)
   --seed-out PATH      also persist the signing seed here (required when the
                        seed is generated rather than supplied)
-  --seed HEX           explicit 64-hex-char signing seed (or env
-                       CCOS_ISSUER_SEED_HEX)
+  --seed-file PATH     existing 64-hex-char signing seed, in a file that only
+                       its owner can read (or env CCOS_ISSUER_SEED_HEX)
   --org ID             organization (default: memorithm)
   --actor ID           actor (default: soulsystem)
   --audience AUD       deployment audience (default: ccos-enterprise-tarek)
@@ -69,7 +69,7 @@ struct Options {
     state_dir: PathBuf,
     out: PathBuf,
     seed_out: Option<PathBuf>,
-    seed_hex: Option<String>,
+    seed_file: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -86,7 +86,7 @@ impl Default for Options {
             state_dir: PathBuf::from("/var/lib/ccos-enterprise"),
             out: PathBuf::from("ccos-enterprise.env"),
             seed_out: None,
-            seed_hex: None,
+            seed_file: None,
         }
     }
 }
@@ -107,7 +107,14 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--help" | "-h" => return Err(USAGE.to_string()),
             "--out" => options.out = PathBuf::from(value()?),
             "--seed-out" => options.seed_out = Some(PathBuf::from(value()?)),
-            "--seed" => options.seed_hex = Some(value()?),
+            "--seed-file" => options.seed_file = Some(PathBuf::from(value()?)),
+            "--seed" => {
+                return Err(
+                    "--seed is no longer accepted: every user of this machine can \
+                            read the arguments of a command. Use --seed-file PATH"
+                        .into(),
+                )
+            }
             "--org" => options.org = value()?,
             "--actor" => options.actor = value()?,
             "--audience" => options.audience = value()?,
@@ -171,6 +178,21 @@ fn decode_seed_hex(value: &str) -> Result<[u8; 32], String> {
     Ok(seed)
 }
 
+fn read_seed_file(path: &Path) -> Result<String, String> {
+    let failed = |error| format!("cannot read the seed file {}: {error}", path.display());
+    let file = File::open(path).map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} must be a file that only its owner can read (`chmod 600`)",
+            path.display()
+        ));
+    }
+    let mut text = String::new();
+    file.take(256).read_to_string(&mut text).map_err(failed)?;
+    Ok(text)
+}
+
 fn unix_now() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -217,10 +239,10 @@ fn run(args: Vec<String>) -> Result<String, String> {
     let options = parse_options(&args)?;
     validate(&options)?;
 
-    let supplied_seed = options
-        .seed_hex
-        .clone()
-        .or_else(|| std::env::var("CCOS_ISSUER_SEED_HEX").ok());
+    let supplied_seed = match &options.seed_file {
+        Some(path) => Some(read_seed_file(path)?),
+        None => std::env::var("CCOS_ISSUER_SEED_HEX").ok(),
+    };
     let generated = supplied_seed.is_none();
     let seed = match supplied_seed.as_deref() {
         Some(hex_value) => decode_seed_hex(hex_value)?,
@@ -380,6 +402,11 @@ mod tests {
         write_secret_file(&path, "one\n").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "secrets must be owner-only");
+
+        assert_eq!(read_seed_file(&path).unwrap(), "one\n");
+        std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
+        assert!(read_seed_file(&path).is_err(), "others can read this seed");
+        assert!(parse_options(&["--seed".into(), "ab".repeat(32)]).is_err());
 
         // A second write must fail rather than silently rotate a live secret.
         assert!(write_secret_file(&path, "two\n").is_err());

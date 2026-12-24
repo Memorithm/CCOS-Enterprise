@@ -76,8 +76,37 @@ Issuer mismatch rapporté `WrongAudience` (`oidc.rs:212`) ; `TenantId` non valid
 
 ## 4. Statut des correctifs
 
-> Mis à jour après la passe de correction (voir historique git).
+Relu constat par constat le 2026-12-24 sur le code de `main` (`643e706`), avec
+les corrections de la même date.
 
-| Anomalie | Statut | Correctif |
+| Anomalie | Statut | Détail |
 |---|---|---|
-| (à remplir après la passe de correction) | | |
+| H-1 | Corrigé | Rôles indexés par organisation et acteur |
+| H-2 | Corrigé | mTLS, OIDC et jetons consultent la même liste (`SharedRevocations`) |
+| M-1 | Corrigé le 2026-12-24 | `--seed` est refusé ; `--seed-file` exige un fichier privé. La commande `ccos-enterprise` garde sa clé de signature chiffrée |
+| M-2 | Limite documentée | Révocations durables, mais un seul serveur par déploiement : rien n'est partagé entre plusieurs machines |
+| M-3 | Corrigé | `AuthenticatedActor` n'est plus sérialisable |
+| M-4 | Atténué | Le constructeur court est réservé aux tests ; celui de production reste une affirmation du terminateur TLS |
+| M-5 | Corrigé | Les accès directs sont réservés aux tests |
+| M-6 | Atténué | Quota en nombre d'éléments, de taille bornée |
+| M-7 | Ouvert (bibliothèque `ccos-enterprise-backup`) | Le produit installable ne l'utilise plus : ses sauvegardes sont chiffrées et authentifiées, et une restauration exige la clé et un répertoire neuf |
+| M-8 | Corrigé le 2026-12-24 | Fichiers d'état du serveur PHP réservés à leur propriétaire |
+| M-9 | Ouvert | `expires_at` reste facultatif dans une liste de révocation de licences |
+| M-10 | Corrigé le 2026-12-24 | Verrou commun au serveur, à la commande d'administration et au PHP. Un envoi SFTP sur un registre en service ne le prend pas |
+| M-11 | Corrigé le 2026-12-24 | Corps de requête limité à 4 Kio |
+| L-1 | Corrigé le 2026-12-24 | Index par expiration |
+| L-2, L-3 | Corrigé | Jetons à plusieurs audiences et `not_before` contrôlés |
+| L-4 | Limite connue | Un appel admis puis en échec est annulé dans le registre des décisions ; il reste dans le journal d'exécution |
+| L-5, L-6 | Ouvert (bibliothèque `ccos-enterprise-backup`) | Voir M-7 |
+| L-7 | Corrigé le 2026-12-24 | Une horloge antérieure à 1970 refuse les approbations datées |
+| L-8 | Limite documentée | Le serveur garde la valeur par défaut |
+| L-9 | Corrigé | Plafond global de 64 Gio |
+| L-10, L-11 | Corrigé le 2026-12-24 | `no-store` ; le PHP refuse toute requête hors HTTPS |
+| L-12 | Choix assumé | `CCOS_MACHINE_ID` sert aux conteneurs ; le client contrôle sa machine |
+| L-13 | Corrigé le 2026-12-24 | Une pré-version précède sa version |
+
+Constats trouvés et corrigés le 2026-12-24 en interrompant chaque opération à
+chaque écriture (`scripts/test-interruptions.py`) : une validation des documents
+publiée à moitié pouvait perdre ses fichiers sur un disque défaillant ; une
+initialisation interrompue pendant l'écriture de la clé ne pouvait pas être
+reprise.

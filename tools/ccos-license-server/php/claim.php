@@ -41,6 +41,7 @@ declare(strict_types=1);
 const CCOS_VAULT_PATH = __DIR__ . '/../ccos-license/vault.json';
 const CCOS_SEED_PATH  = __DIR__ . '/../ccos-license/seed.hex';
 const CCOS_RATE_PATH  = __DIR__ . '/../ccos-license/rate.txt';
+const CCOS_MAX_BODY_BYTES = 4096;
 const CCOS_RATE_MAX_PER_MIN = 30; // global — 100-bit codes need no more
 
 const CLAIM_SCHEMA = 'ccos.claim/v1';
@@ -208,6 +209,16 @@ function handle_claim(string $codeHash, string $machine, int $now): array
         return [500, ['error' => 'counter misconfigured (signing seed unavailable)']];
     }
 
+    // On shared hosting the default permissions let other accounts read the
+    // ledger: everything written from here on is for this account alone.
+    umask(0077);
+    foreach ([CCOS_SEED_PATH, CCOS_VAULT_PATH, CCOS_RATE_PATH] as $path) {
+        $mode = @fileperms($path);
+        if ($mode !== false && ($mode & 0077) !== 0 && !@chmod($path, 0600)) {
+            return [500, ['error' => 'counter misconfigured (state files are readable by others)']];
+        }
+    }
+
     $lock = fopen(CCOS_VAULT_PATH . '.lock', 'c');
     if ($lock === false || !flock($lock, LOCK_EX)) {
         return [500, ['error' => 'counter busy — try again']];
@@ -239,6 +250,7 @@ function handle_claim(string $codeHash, string $machine, int $now): array
         // Durable-ish persist inside the lock: temp sibling + atomic rename.
         $json = json_encode($vault, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
         $tmp = CCOS_VAULT_PATH . '.tmp';
+        @unlink($tmp); // An old temporary file would keep its permissions.
         if (@file_put_contents($tmp, $json) === false || !@rename($tmp, CCOS_VAULT_PATH)) {
             @unlink($tmp);
             return [500, ['error' => 'persistence failure — nothing was issued']];
@@ -339,9 +351,21 @@ function respond_json(int $status, array $body): void
     exit;
 }
 
+// `webroot.htaccess` redirects to HTTPS; where it is not applied, refuse: a
+// claim code or a token must never travel in clear.
+$https = ($_SERVER['HTTPS'] ?? '') !== '' && strtolower($_SERVER['HTTPS']) !== 'off';
+if (!$https) {
+    respond_json(403, ['error' => 'this counter only answers over HTTPS']);
+}
+
 if ($method === 'POST' && empty($_POST)) {
-    // The API path `ccos license claim` speaks: a raw JSON body.
-    $req = json_decode(file_get_contents('php://input') ?: '', true);
+    // The API path `ccos license claim` speaks: a raw JSON body. A claim is
+    // two hashes: never read more than a bounded prefix of what is sent.
+    $raw = file_get_contents('php://input', false, null, 0, CCOS_MAX_BODY_BYTES + 1) ?: '';
+    if (strlen($raw) > CCOS_MAX_BODY_BYTES) {
+        respond_json(413, ['error' => 'claim request too large']);
+    }
+    $req = json_decode($raw, true);
     if (!is_array($req) || ($req['schema'] ?? '') !== CLAIM_SCHEMA) {
         respond_json(400, ['error' => 'malformed claim request']);
     }

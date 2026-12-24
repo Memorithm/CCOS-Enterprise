@@ -356,6 +356,21 @@ impl Vault {
         Ok(())
     }
 
+    /// Exclude every other cooperating writer — the daemon, the admin CLI and
+    /// the PHP counter use the same `<vault>.lock` — until the guard is dropped.
+    /// Take it before loading what is about to be changed and saved.
+    pub fn lock(path: &Path) -> io::Result<std::fs::File> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(name)?;
+        file.lock()?;
+        Ok(file)
+    }
+
     /// Write durably (atomic rename + fsync — the flip must survive a crash
     /// *before* the token is disclosed).
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -504,10 +519,10 @@ impl Counter {
     /// Cheap by design: a `stat` per claim, and a re-read only when the
     /// fingerprint actually moved. Two caveats worth stating plainly — an
     /// edit that preserves both length and modification time is missed (file
-    /// timestamps are coarse), and this closes the *stale-read* window, not
-    /// the write race: an upload landing between this refresh and the save
-    /// below is still lost. Concurrent editing of a live vault needs file
-    /// locking, which is a larger change than this repair.
+    /// timestamps are coarse), and an *upload* over a live vault takes no lock:
+    /// one landing between this refresh and the save below is still lost.
+    /// `ccos-license-admin` on the same machine does take it
+    /// ([`Vault::lock`]) and cannot lose a change that way.
     pub fn refresh_vault(&mut self) -> io::Result<()> {
         let Some(current) = fingerprint(&self.vault_path) else {
             // No file to adopt. The daemon refuses to start without a
@@ -577,6 +592,14 @@ impl Counter {
         if !self.bucket.allow() {
             return (429, err_body("rate limited — try again shortly"));
         }
+        // One writer at a time, from the reading to the saving of the ledger.
+        let _lock = match Vault::lock(&self.vault_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("[counter] vault lock FAILED, claim refused: {e}");
+                return (500, err_body("ledger unavailable — nothing was issued"));
+            }
+        };
         // Adopt any out-of-band edit BEFORE deciding, so a revocation applied
         // while this process was running is honoured instead of overwritten.
         // Fail closed: a ledger we cannot re-read is one we must not flip.
@@ -897,7 +920,7 @@ fn write_response(
         ""
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{allow}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1041,6 +1064,31 @@ mod tests {
             machine: machine.into(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_claim_waits_for_an_administrator_and_sees_the_revocation() {
+        let dir = tmp("lock");
+        let path = dir.join("vault.json");
+        let (vault, hash) = vault_with_code();
+        vault.save(&path).unwrap();
+        let mut c = counter(vault, &dir);
+
+        let lock = Vault::lock(&path).unwrap();
+        let mut edited = Vault::load(&path).unwrap();
+        let body = claim_body(&hash, &fp("m1"));
+        let claim = std::thread::spawn(move || c.handle("POST", "/claim", &body, NOW));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!claim.is_finished(), "the administrator holds the vault");
+        let key = ccos_enterprise_governance::claim::vault_key(&hash);
+        edited.entries.get_mut(&key).unwrap().status = Status::Revoked;
+        edited.save(&path).unwrap();
+        drop(lock);
+
+        assert_eq!(claim.join().unwrap().0, 410);
+        let kept = Vault::load(&path).unwrap();
+        assert_eq!(kept.entries[&key].status, Status::Revoked);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

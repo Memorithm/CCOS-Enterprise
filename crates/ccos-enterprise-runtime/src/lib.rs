@@ -2633,19 +2633,16 @@ impl ApprovalLedger {
     }
 }
 
-/// Unix seconds, saturating to `0` if the system clock is before the epoch
-/// (which a governance product must not trust as a negative timestamp).
+/// Unix seconds, for the expiry of approvals.
 ///
-/// The saturation is the fail-closed direction for approval expiry: a clock
-/// at `0` makes every approval-expiry check evaluate at the epoch, and an
-/// approval recorded after the epoch is live. The dangerous direction — a
-/// clock racing *ahead*, which would expire live approvals early — cannot be
-/// produced by a clock behind the epoch, so no ceiling is invented here.
+/// A clock set before the epoch cannot tell whether an approval has expired.
+/// It then reads as the end of time: every approval that has an expiry is
+/// refused until the clock is right, instead of an expired one being accepted.
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or(u64::MAX)
 }
 
 /// A deployment's governed state, as plain data.

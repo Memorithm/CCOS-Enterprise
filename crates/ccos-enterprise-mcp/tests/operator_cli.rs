@@ -883,7 +883,9 @@ fn reading_everything_covers_every_document_and_resumes() {
     }
     let last = sent.last().unwrap();
     assert!(last.contains("[r00.md] Report 0. Marker-0-end."), "{last}");
-    assert!(last.matches("Marker-").count() > 4, "{last}");
+    for marker in ["Marker-10-end", "Marker-20-end", "Marker-30-end"] {
+        assert!(last.contains(marker), "{last}");
+    }
     assert!(!last.contains("dolphins"), "{last}");
     assert_eq!(
         fs::read_dir(workspace.path("home/answers"))

@@ -65,10 +65,11 @@ model works on the parts it needs, or on all of them one after the other.
 
 `ask` does the same for a model that has no tools: it fills the window with the
 closest passages and prints their sources. `ask --read-all` gives the model every
-document in turn, keeps its findings, then combines them. It announces the number
+document in turn and asks it to quote what matters; quotations that are not in the
+documents are dropped, and the answer is written from the others. It announces the number
 of tokens first, asks for `--yes` before sending them to another machine, and
-resumes where it stopped after an interruption. The answer of a sweep is as good as
-the model that reads each part.
+resumes where it stopped after an interruption. A model can still overlook a
+sentence: prefer a capable one, or smaller parts with `--max-input-tokens`.
 
 Measured on 4 CPU cores, with 4,666 Wikipedia documents in English and French,
 106 MB, **26.5 million tokens** counted with the Qwen2.5 tokenizer:

@@ -852,10 +852,16 @@ fn reading_everything_covers_every_document_and_resumes() {
     }
     workspace.import_verified();
     // The service stops for good after three parts.
-    let (address, received) = fake_model(|number, _| match number {
-        1..=3 => (200, format!("fact {number}")),
+    let (address, received) = fake_model(|number, body| match number {
         4 => (401, String::new()),
-        _ => (200, format!("later {number}")),
+        // It quotes the first report of its part, and invents another one.
+        _ => {
+            let body = body.to_string();
+            let marker = body.split("Marker-").nth(1).unwrap_or_default();
+            let marker = marker.split("-end").next().unwrap_or_default();
+            let quote = format!("Report {marker}. Marker-{marker}-end.");
+            (200, format!("{quote}\nInvented report about dolphins."))
+        }
     });
     choose_model(&workspace, &address);
     let ask = ["ask", "How many reports are there?", "--read-all"];
@@ -867,17 +873,18 @@ fn reading_everything_covers_every_document_and_resumes() {
     );
 
     let sent: Vec<String> = received.try_iter().map(|body| body.to_string()).collect();
+    // The last request holds the quotations, the others the documents.
+    let parts = &sent[..sent.len() - 1];
     for n in 0..40 {
         let marker = format!("Marker-{n}-end");
-        let times = sent.iter().filter(|body| body.contains(&marker)).count();
+        let times = parts.iter().filter(|body| body.contains(&marker)).count();
         // Only the part that failed was sent twice.
         assert!((1..=2).contains(&times), "{marker}: {times}");
     }
     let last = sent.last().unwrap();
-    assert!(
-        last.contains("fact 1") && last.contains("later 5"),
-        "{last}"
-    );
+    assert!(last.contains("[r00.md] Report 0. Marker-0-end."), "{last}");
+    assert!(last.matches("Marker-").count() > 4, "{last}");
+    assert!(!last.contains("dolphins"), "{last}");
     assert_eq!(
         fs::read_dir(workspace.path("home/answers"))
             .unwrap()

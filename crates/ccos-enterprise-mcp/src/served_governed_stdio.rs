@@ -5,6 +5,7 @@
 //! governance settlement. It owns no independent authorization state.
 
 use super::*;
+use ccos_enterprise_mcp::corpus_tools::CorpusCall;
 use ccos_enterprise_mcp::governed_advanced_qpages::{
     advanced_kind, advanced_variant, parse_advanced_arguments, AdvancedArguments,
 };
@@ -35,8 +36,9 @@ struct GovernedContextArguments {
     result_json_limit: Option<ResultJsonLimit>,
 }
 
-/// Validated arguments for one of the two governed read tools sharing this seam.
+/// Validated arguments for one of the governed read tools sharing this seam.
 enum GovernedRead {
+    Corpus(CorpusCall),
     Context(GovernedContextArguments),
     DocumentRecall(DocumentRecallArguments),
     Sharded(DocumentRecallArguments),
@@ -92,7 +94,11 @@ impl Server {
         let connection = connection_mode(&request.tool);
         let advanced = advanced_kind(&request.tool);
         let sharded = request.tool == SHARDED_TOOL;
-        let parsed = if sharded {
+        let parsed = if is_corpus_tool(&request.tool) {
+            GovernedRead::Corpus(
+                CorpusCall::parse(&request.tool, arguments).map_err(|error| (-32602, error))?,
+            )
+        } else if sharded {
             GovernedRead::Sharded(
                 parse_document_recall_arguments(arguments).map_err(|e| (-32602, e.to_string()))?,
             )
@@ -191,6 +197,7 @@ impl Server {
                 }
 
                 let result = match &parsed {
+                    GovernedRead::Corpus(call) => self.read_corpus(request, call),
                     GovernedRead::Context(parsed) => self.read_governed_context(request, parsed),
                     GovernedRead::DocumentRecall(parsed) => {
                         self.read_governed_documents(request, parsed)
@@ -303,6 +310,12 @@ impl Server {
             }
         }
         Ok(response)
+    }
+
+    fn read_corpus(&self, request: &GatewayRequest, call: &CorpusCall) -> Result<Value, String> {
+        let corpus = self.corpus.as_ref().ok_or("corpus unavailable")?;
+        call.answer(corpus, &request.request_id)
+            .map_err(|error| error.to_string())
     }
 
     fn read_governed_sharded(

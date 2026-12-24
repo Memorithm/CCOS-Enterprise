@@ -136,6 +136,8 @@ struct DataAtRestPolicy {
     evidence_knowledge: Option<AtRestRoot>,
     #[serde(default)]
     source_blobs: Option<AtRestRoot>,
+    #[serde(default)]
+    corpus: Option<AtRestRoot>,
     backup_roots: Vec<AtRestRoot>,
 }
 
@@ -145,6 +147,10 @@ struct RestoreEvidence<'a> {
     backup_receipt_paths: &'a [PathBuf],
 }
 
+use ccos_enterprise_corpus::Corpus;
+use ccos_enterprise_mcp::corpus_tools::{
+    corpus_instructions, corpus_tool_specs, govern_corpus, is_corpus_tool,
+};
 use ccos_enterprise_mcp::governed_advanced_qpages::{
     advanced_kind, advanced_tool_spec, advanced_variant, ADVANCED_TOOLS,
 };
@@ -181,6 +187,8 @@ struct Config {
     state_dir: PathBuf,
     governed_memory_root: Option<PathBuf>,
     envelope: Option<std::sync::Arc<ccos_enterprise_envelope::EnvelopeCipher>>,
+    /// Encrypted document corpus, changed by its operator only.
+    corpus_root: Option<PathBuf>,
     evidence_roots: Option<(PathBuf, PathBuf)>,
     /// Ranking of the derived `memory.document_recall` index (lexical BM25 unless opted in).
     document_ranker: ccos_enterprise_mcp::DocumentRanker,
@@ -234,6 +242,11 @@ impl Config {
                     .map_err(|e| e.to_string())
             })
             .transpose()?;
+        let corpus_root = match std::env::var_os("CCOS_ENTERPRISE_CORPUS_ROOT") {
+            None => None,
+            Some(root) if !root.is_empty() && envelope.is_some() => Some(PathBuf::from(root)),
+            Some(_) => return Err("the corpus requires CCOS_ENTERPRISE_ENVELOPE_CONFIG".into()),
+        };
         let evidence_roots = match (
             std::env::var_os("CCOS_ENTERPRISE_EVIDENCE_KNOWLEDGE_ROOT"),
             std::env::var_os("CCOS_ENTERPRISE_SOURCE_BLOBS_ROOT"),
@@ -317,6 +330,7 @@ impl Config {
             &state_dir,
             governed_memory_root.as_deref(),
             evidence_roots.as_ref(),
+            corpus_root.as_deref(),
             envelope.is_some(),
         )?;
         Ok(Self {
@@ -340,6 +354,7 @@ impl Config {
             state_dir,
             governed_memory_root,
             envelope,
+            corpus_root,
             evidence_roots,
             document_ranker,
             bootstrap_cost_bounded,
@@ -424,6 +439,7 @@ fn validate_data_at_rest_profile(
     state_dir: &Path,
     governed_memory_root: Option<&Path>,
     evidence_roots: Option<&(PathBuf, PathBuf)>,
+    corpus_root: Option<&Path>,
     envelope_configured: bool,
 ) -> Result<(), String> {
     let profile = data_at_rest_profile_from(std::env::var("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE"))?;
@@ -464,7 +480,8 @@ fn validate_data_at_rest_profile(
                     backup_receipt_paths: &backup_receipts,
                 },
                 envelope_configured,
-            )
+            )?;
+            validate_production_corpus(&policy, corpus_root)
         }
         _ => Err("CCOS_ENTERPRISE_DATA_AT_REST_PROFILE must be development or production".into()),
     }
@@ -640,6 +657,37 @@ fn validate_policy_root(
         return Err(format!("{label} does not match the configured root"));
     }
     Ok(configured)
+}
+
+/// A corpus must be declared, as encrypted by the application, apart from the
+/// roots that were validated with the rest of the policy.
+fn validate_production_corpus(
+    policy: &DataAtRestPolicy,
+    corpus_root: Option<&Path>,
+) -> Result<(), String> {
+    let (configured, declared) = match (corpus_root, &policy.corpus) {
+        (None, None) => return Ok(()),
+        (Some(configured), Some(declared)) => (configured, declared),
+        _ => return Err("the corpus and its at-rest declaration must be complete".into()),
+    };
+    let corpus = validate_policy_root(
+        configured,
+        declared,
+        AtRestProtection::ApplicationEnvelope,
+        "corpus root",
+    )?;
+    let others = [&policy.state, &policy.governed_provider]
+        .into_iter()
+        .chain(&policy.evidence_knowledge)
+        .chain(&policy.source_blobs)
+        .chain(&policy.backup_roots);
+    for other in others {
+        let other = canonical_trusted_directory(&other.root, "declared root")?;
+        if other.starts_with(&corpus) || corpus.starts_with(&other) {
+            return Err("the corpus root overlaps another declared root".into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_production_data_at_rest_policy(
@@ -1387,6 +1435,7 @@ struct Server {
     correlation: execution::ExecutionJournal,
     front_door: GovernedMcp<JournaledBackend>,
     governed_memory: Option<ccos_enterprise_provider_adapter::generation::ProviderGenerationStore>,
+    corpus: Option<Corpus>,
     evidence: Option<served_provenance::ServedEvidence>,
     document_index: Option<served_governed_stdio::DocumentIndex>,
     connection_catalog: Option<GovernedConnectionCatalog>,
@@ -1407,6 +1456,9 @@ impl Server {
             ccos_enterprise_mcp::govern_governed_document_recall(&mut deployment);
             ccos_enterprise_mcp::govern_governed_evidence_write(&mut deployment);
             ccos_enterprise_mcp::govern_governed_purge(&mut deployment);
+        }
+        if config.corpus_root.is_some() {
+            govern_corpus(&mut deployment);
         }
         let mut tenant = TenantState::new(config.token_budget);
         tenant.allow_model(&config.model);
@@ -1661,6 +1713,9 @@ impl Server {
             ccos_enterprise_mcp::govern_governed_evidence_write(&mut deployment);
             ccos_enterprise_mcp::govern_governed_purge(&mut deployment);
         }
+        if config.corpus_root.is_some() {
+            govern_corpus(&mut deployment);
+        }
 
         let skills_root = config.state_dir.join(SKILLS_DIR).join(&config.tenant);
         let skill_store = SkillStore::open(&skills_root)
@@ -1746,6 +1801,13 @@ impl Server {
             Some(open_governed_provider(&config)?)
         } else {
             None
+        };
+        let corpus = match (&config.corpus_root, &config.envelope) {
+            (Some(root), Some(cipher)) => Some(
+                Corpus::open(root, std::sync::Arc::clone(cipher))
+                    .map_err(|error| format!("cannot open the document corpus: {error}"))?,
+            ),
+            _ => None,
         };
         // Derived text index: rebuilt from the verified governed assets, never stored apart.
         let document_index = governed_memory
@@ -1841,6 +1903,7 @@ impl Server {
             correlation,
             front_door,
             governed_memory,
+            corpus,
             evidence,
             document_index,
             connection_catalog,
@@ -1940,15 +2003,27 @@ impl Server {
             .map_err(|error| format!("cannot persist Enterprise host correlation: {error}"))
     }
 
+    fn initialize(&self) -> Result<Value, (i64, String)> {
+        let mut result = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "ccos-enterprise", "version": env!("CARGO_PKG_VERSION") }
+        });
+        if let Some(corpus) = &self.corpus {
+            let status = corpus.status().map_err(|error| {
+                eprintln!("ccos-enterprise-mcp: the document corpus is unavailable: {error}");
+                (-32000, "document corpus unavailable".to_string())
+            })?;
+            result["instructions"] = corpus_instructions(&status).into();
+        }
+        Ok(result)
+    }
+
     fn handle(&mut self, message: &Value) -> Option<Value> {
         let id = message.get("id")?.clone();
         let method = message.get("method")?.as_str()?;
         let result = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "ccos-enterprise", "version": env!("CARGO_PKG_VERSION") }
-            })),
+            "initialize" => self.initialize(),
             "ping" => Ok(json!({})),
             "tools/list" => {
                 enterprise_specs(self.config.core_tools, self.governed_memory.is_some()).and_then(
@@ -2034,6 +2109,9 @@ impl Server {
                                 }
                                 tools.push(sharded_tool_spec());
                             }
+                        }
+                        if self.corpus.is_some() {
+                            tools.extend(corpus_tool_specs());
                         }
                         Ok(json!({ "tools": tools }))
                     },
@@ -2596,6 +2674,12 @@ impl Server {
         {
             return self.call_governed_mutation(&identity, &request, &meta, &arguments);
         }
+        if is_corpus_tool(&request.tool) {
+            if self.corpus.is_none() {
+                return Ok(tool_error("CCOS Enterprise corpus is not enabled"));
+            }
+            return self.call_governed_context(&identity, &request, &meta, &arguments);
+        }
         if request.tool == SHARDED_TOOL {
             if self.sharded_recall.is_none() || self.governed_memory.is_none() {
                 return Ok(tool_error("CCOS Enterprise shard recall is not enabled"));
@@ -3138,6 +3222,7 @@ mod tests {
                 AtRestProtection::OperatorManagedEncryptedVolume,
                 "sources/acme",
             )),
+            corpus: None,
             backup_roots: vec![at_rest_root(
                 backups.clone(),
                 AtRestProtection::OperatorManagedEncryptedVolume,
@@ -3183,6 +3268,7 @@ mod tests {
             )),
             governed_memory_root: None,
             envelope: None,
+            corpus_root: None,
             evidence_roots: None,
             document_ranker: ccos_enterprise_mcp::DocumentRanker::lexical(),
             bootstrap_cost_bounded: false,

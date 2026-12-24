@@ -58,6 +58,7 @@ pub use document_ranking::{
 pub mod connection_journal;
 #[cfg(unix)]
 pub mod connection_store;
+pub mod corpus_tools;
 pub mod governed_advanced_qpages;
 pub mod governed_connections;
 pub mod governed_context_tool;

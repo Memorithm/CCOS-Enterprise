@@ -398,6 +398,7 @@ dependencies = [
  "ccos-dense-encoder",
  "ccos-enterprise-auth",
  "ccos-enterprise-backup",
+ "ccos-enterprise-corpus",
  "ccos-enterprise-decision-service",
  "ccos-enterprise-docmemory",
  "ccos-enterprise-envelope",

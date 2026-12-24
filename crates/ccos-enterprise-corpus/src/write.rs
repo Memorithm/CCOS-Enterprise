@@ -208,7 +208,7 @@ impl Writer {
             manifest.publish(root, &writer.corpus.cipher)?;
             writer.current = writer.corpus.refreshed(true)?;
         } else {
-            writer.delete_leftovers()?;
+            writer.settle()?;
         }
         writer.names = writer.known_sources()?;
         Ok(writer)
@@ -286,11 +286,32 @@ impl Writer {
         Ok(())
     }
 
-    /// Delete what an interruption left: files with the names this crate gives
-    /// that the manifest does not name.
-    fn delete_leftovers(&self) -> Result<(), CorpusError> {
+    /// Take up the commit that the disk holds, which may be newer than the last
+    /// one known here when its publication failed half-way, and delete what an
+    /// interruption left: files with the names this crate gives that no manifest
+    /// names.
+    fn settle(&mut self) -> Result<(), CorpusError> {
+        self.current = self.corpus.refreshed(true)?;
+        if self.current.from_copy {
+            // Which commit is the last one is for the next `open` to verify.
+            return Ok(());
+        }
+        let root = &self.corpus.root;
+        let cipher = &self.corpus.cipher;
+        let manifest = &self.current.manifest;
+        let mut named = files(manifest);
+        let copy = Manifest::load_copy(root, cipher);
+        let same = copy
+            .as_ref()
+            .is_some_and(|copy| copy.generation == manifest.generation);
+        if !same && manifest.publish(root, cipher).is_err() {
+            // Without room to publish, the previous commit may be the one that
+            // survives a power cut: it keeps its files.
+            named.extend(copy.iter().flat_map(files));
+        }
+        // The manifest may have been renamed and not made durable.
+        sync_directory(root)?;
         let directory = self.segments();
-        let named = files(&self.current.manifest);
         let entries = fs::read_dir(&directory).map_err(|e| CorpusError::io(&directory, e))?;
         for entry in entries {
             let entry = entry.map_err(|e| CorpusError::io(&directory, e))?;
@@ -372,7 +393,7 @@ impl Writer {
         if let Err(error) = outcome {
             // What was not committed is not part of the corpus. Failing to clean
             // up now is harmless: the next writer does it.
-            let _ = self.delete_leftovers();
+            let _ = self.settle();
             self.names = self.known_sources()?;
             return Err(error);
         }

@@ -22,8 +22,9 @@ use crate::archive::disk_usage;
 use crate::args::Args;
 use crate::bridge::{probe, server_binary};
 use crate::home::{
-    open_key_file, private_dir, remove, replace, sync_dir, write_new, Config, Home, Layout,
-    CONFIG_FILE, CONFIG_SCHEMA, CORPUS_DIR, JOURNAL_FILE, KEYS_FILE, PROVIDER_DIR,
+    key_file_variable, open_key_file, private_dir, remove, replace, write_new, Config, Home,
+    Layout, CONFIG_FILE, CONFIG_SCHEMA, CORPUS_DIR, JOURNAL_FILE, KEYS_FILE, KEY_FILE_VARIABLE,
+    PROVIDER_DIR,
 };
 use crate::identity::Secrets;
 use crate::journal;
@@ -51,10 +52,31 @@ pub fn absolute(path: &Path) -> Result<PathBuf, String> {
         .join(name))
 }
 
+/// The key file named by `--key-file` or by the environment.
+pub fn chosen_key_file(args: &Args) -> Result<Option<PathBuf>, String> {
+    let chosen = args
+        .get("key-file")
+        .map(Path::new)
+        .map(absolute)
+        .transpose()?;
+    // The variable wins over a home's own setting, so it must name the same file.
+    let variable = key_file_variable().as_deref().map(absolute).transpose()?;
+    if let (Some(chosen), Some(variable)) = (&chosen, &variable) {
+        if chosen != variable {
+            return Err(format!(
+                "--key-file names {} but {KEY_FILE_VARIABLE} names {}; unset the variable",
+                chosen.display(),
+                variable.display()
+            ));
+        }
+    }
+    Ok(chosen.or(variable))
+}
+
 /// `home` and `home.key.json` side by side, unless the operator chose a place.
 fn key_file(args: &Args, home: &Path) -> Result<PathBuf, String> {
-    let path = match args.get("key-file") {
-        Some(path) => absolute(Path::new(path))?,
+    let path = match chosen_key_file(args)? {
+        Some(path) => path,
         None => {
             let home = std::path::absolute(home)
                 .map_err(|error| format!("cannot resolve {}: {error}", home.display()))?;
@@ -71,14 +93,12 @@ fn key_file(args: &Args, home: &Path) -> Result<PathBuf, String> {
 
 /// Use an existing key file, or create one that only the operator can read.
 fn prepare_key_file(path: &Path, config: &Config) -> Result<(), String> {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err() {
         let keyring = Keyring::generate(config.tenant_id()?)
             .and_then(|keyring| keyring.encode())
             .map_err(|error| format!("cannot create a key: {error}"))?;
-        write_new(path, &keyring)?;
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
-        }
+        // An interruption must not leave an empty key file behind.
+        replace(path, &keyring)?;
     }
     Ok(())
 }

@@ -561,6 +561,40 @@ fn leftovers_of_an_interruption_disappear_and_strangers_stay() {
 }
 
 #[test]
+fn a_commit_published_by_half_keeps_its_files() {
+    let store = Store::new();
+    store.import(vec![Input::text("a.md", "first")], true);
+    let copy = store.root().join("manifest-copy.sealed");
+    let previous = fs::read(&copy).unwrap();
+    let mut writer = store.writer();
+    // The manifest is replaced, then its copy cannot be.
+    fs::remove_file(&copy).unwrap();
+    fs::create_dir_all(copy.join("in-the-way")).unwrap();
+    let import = |writer: &mut Writer, name: &str| {
+        let options = ImportOptions {
+            review: Some(review("ok")),
+            ..ImportOptions::default()
+        };
+        writer.import([Input::text(name, name)].into_iter(), &options, |_| ())
+    };
+    assert!(import(&mut writer, "b.md").is_err());
+    store.corpus().verify().unwrap();
+    assert_eq!(sweep(&store.corpus(), 1000).len(), 2);
+    drop(writer);
+
+    fs::remove_dir_all(&copy).unwrap();
+    fs::write(&copy, previous).unwrap();
+    let mut writer = store.writer();
+    assert_eq!(
+        fs::read(&copy).unwrap(),
+        fs::read(store.root().join("manifest.sealed")).unwrap()
+    );
+    import(&mut writer, "c.md").unwrap();
+    store.corpus().verify().unwrap();
+    assert_eq!(sweep(&store.corpus(), 1000).len(), 3);
+}
+
+#[test]
 fn a_new_key_takes_over_and_the_old_one_stops_working() {
     let first = keyring();
     let stored = first.encode().unwrap();

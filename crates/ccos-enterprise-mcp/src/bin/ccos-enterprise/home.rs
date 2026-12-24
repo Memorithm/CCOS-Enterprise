@@ -47,7 +47,7 @@ const HOME_LOCK: &str = "home.lock";
 const SESSION_LOCK: &str = "session.lock";
 const ACTIVITY_LOCK: &str = "activity.lock";
 /// Names a key file, instead of the one recorded in the configuration.
-const KEY_FILE_VARIABLE: &str = "CCOS_ENTERPRISE_KEY_FILE";
+pub const KEY_FILE_VARIABLE: &str = "CCOS_ENTERPRISE_KEY_FILE";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 
 /// Server settings an operator may add to `server_options`. Identity, key,
@@ -320,10 +320,14 @@ impl Home {
     }
 }
 
-fn key_file(config: &Config) -> PathBuf {
+pub fn key_file_variable() -> Option<PathBuf> {
     std::env::var_os(KEY_FILE_VARIABLE)
         .filter(|path| !path.is_empty())
-        .map_or_else(|| config.key_file.clone(), PathBuf::from)
+        .map(PathBuf::from)
+}
+
+fn key_file(config: &Config) -> PathBuf {
+    key_file_variable().unwrap_or_else(|| config.key_file.clone())
 }
 
 pub fn open_key_file(path: &Path, tenant: &str) -> Result<Arc<EnvelopeCipher>, String> {

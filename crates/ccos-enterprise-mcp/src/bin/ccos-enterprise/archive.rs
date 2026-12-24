@@ -31,7 +31,7 @@ use crate::home::{
     Layout, CONFIG_FILE, CORPUS_DIR, JOURNAL_FILE, KEYS_FILE, PROVIDER_DIR, STATE_DIR,
 };
 use crate::identity::{random_hex, Secrets};
-use crate::operate::absolute;
+use crate::operate::chosen_key_file;
 
 const SCHEMA: &str = "ccos-enterprise-home-backup/v2";
 const OBJECTS: &str = "objects";
@@ -517,7 +517,8 @@ pub fn restore(args: &Args) -> Result<(), String> {
     args.no_positional()?;
     let requested = args.home()?;
     let root = Path::new(args.required("from")?);
-    let key_file = absolute(Path::new(args.required("key-file")?))?;
+    let key_file = chosen_key_file(args)?
+        .ok_or("a restore needs the deployment's key file: give it with --key-file")?;
     let backup = chosen(args, root)?;
     let cipher = open_key_file(&key_file, &backup.tenant)?;
     let index = open_index(root, &backup, &cipher)?;

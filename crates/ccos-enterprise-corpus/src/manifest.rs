@@ -150,6 +150,13 @@ impl Manifest {
         }
     }
 
+    /// The copy, if it can be read.
+    pub(crate) fn load_copy(root: &Path, cipher: &EnvelopeCipher) -> Option<Self> {
+        read(&root.join(MANIFEST_COPY))
+            .and_then(|sealed| Self::decode(cipher, &sealed))
+            .ok()
+    }
+
     /// Publish this manifest. Every file it names must be durable already.
     pub(crate) fn publish(&self, root: &Path, cipher: &EnvelopeCipher) -> Result<(), CorpusError> {
         let mut plain = Zeroizing::new(Vec::with_capacity(1024 * (1 + self.segments.len())));

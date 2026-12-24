@@ -187,7 +187,7 @@ fn selection(
 fn verify(args: &Args) -> Result<(), String> {
     let reason = args.required("reason")?;
     let home = Home::open(&args.home()?)?;
-    let _session = home.session()?;
+    let _locks = home.offline()?;
     let store = home.open_provider()?;
     let ids = if args.has("all-pending") {
         if !args.positional.is_empty() {
@@ -206,7 +206,7 @@ fn purge(args: &Args) -> Result<(), String> {
         return Err("a purge is permanent; repeat the command with --yes".into());
     }
     let home = Home::open(&args.home()?)?;
-    let _session = home.session()?;
+    let _locks = home.offline()?;
     let store = home.open_provider()?;
     let ids = selection(args, &store)?;
     erase(&home, store, ids.into_iter().collect())
@@ -215,7 +215,7 @@ fn purge(args: &Args) -> Result<(), String> {
 fn list(args: &Args) -> Result<(), String> {
     args.no_positional()?;
     let home = Home::open(&args.home()?)?;
-    let _session = home.session()?;
+    let _locks = home.offline()?;
     let store = home.open_provider()?;
     let mut shown = 0;
     for record in store.operator_records() {
@@ -256,7 +256,7 @@ fn show(args: &Args) -> Result<(), String> {
         return Err("notes show needs exactly one identifier".into());
     };
     let home = Home::open(&args.home()?)?;
-    let _session = home.session()?;
+    let _locks = home.offline()?;
     let store = home.open_provider()?;
     let record = store
         .operator_records()

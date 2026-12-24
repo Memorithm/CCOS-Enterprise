@@ -284,7 +284,13 @@ impl Home {
         Ok(file)
     }
 
-    /// Open the notes. The caller must own the session.
+    /// Own the notes while no client is connected and no backup copies them.
+    pub fn offline(&self) -> Result<(File, File), String> {
+        Ok((self.session()?, self.activity()?))
+    }
+
+    /// Open the notes. The caller must own the session and the activity:
+    /// opening them clears what an interrupted write left.
     pub fn open_provider(&self) -> Result<ProviderGenerationStore, String> {
         self.open_provider_with(&self.cipher)
     }

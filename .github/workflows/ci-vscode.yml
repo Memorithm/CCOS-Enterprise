@@ -1,0 +1,33 @@
+name: CCOS Focus extension
+on:
+  pull_request:
+    paths:
+      - 'core/editors/vscode/**'
+      - 'scripts/test-vscode-entry.cjs'
+      - '.github/workflows/ci-vscode.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'core/editors/vscode/**'
+      - 'scripts/test-vscode-entry.cjs'
+      - '.github/workflows/ci-vscode.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  focus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+      - name: Compile the extension and exercise its renderer
+        working-directory: core/editors/vscode
+        run: |
+          npm install --ignore-scripts --no-audit --no-fund --no-package-lock
+          npm test
+      - name: Exercise command registration and the compiled entry
+        run: node --test scripts/test-vscode-entry.cjs

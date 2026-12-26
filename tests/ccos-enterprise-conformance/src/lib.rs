@@ -7,6 +7,7 @@
 //!
 //! It now lives in [`ccos_enterprise_runtime`], and this crate re-exports it
 //! so the suite keeps guarding the **real** thing rather than a copy of it.
+//! Tests import the fixture-only actor directly from the runtime.
 //! Nothing is redefined here: if a test compiles against this module, it is
 //! compiled against shipped code.
 //!
@@ -16,7 +17,7 @@
 //! touching the assertion.
 
 pub use ccos_enterprise_runtime::{
-    actor, request, two_tenant_deployment, AuditRecord, Call, Deployment, GovernanceChange,
+    request, two_tenant_deployment, AuditRecord, Call, Deployment, GovernanceChange,
     GovernanceRecord, JournalEntry, Outcome, Refusal, TenantState, DEFAULT_AUDIT_CAPACITY,
     DEFAULT_REPLAY_MEMORY, MAX_IDENTIFIER_BYTES,
 };

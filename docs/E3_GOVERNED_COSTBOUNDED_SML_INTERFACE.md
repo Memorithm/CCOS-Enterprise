@@ -89,3 +89,14 @@ window is asserted by this byte-only route.
 **FR :** CCOS garde son propre mécanisme Q-Pages. Le RAG hybride reste
 un comparateur externe. Le raccordement serveur et le format des scores
 de Genius ne sont pas une preuve d'amélioration de son lecteur.
+
+## MCP implementation
+
+Both variants use the tool identities and query schema in
+`document_recall_contract`. The cost-bounded schema additionally requires
+`result_max_json_bytes`. The document handler calls `governed_recall_packing`
+after admission. The public `governed_qpage_result` module re-exports that
+same packer for the stdio path. Neither public module imports the other.
+
+Run `cargo test --locked -p ccos-enterprise-mcp --test recall_contract`
+to compare the two public schemas.

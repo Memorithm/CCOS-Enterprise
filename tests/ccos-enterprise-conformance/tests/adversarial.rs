@@ -55,10 +55,11 @@ use ccos_enterprise_admin::{validate, AdminAction};
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_backup::BackupManifest;
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
+    request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
     MAX_IDENTIFIER_BYTES,
 };
 use ccos_enterprise_observability::CounterRegistry;
+use ccos_enterprise_runtime::actor;
 
 /// An actor cannot grant itself a role that does not exist, an unassigned
 /// actor holds nothing — and, the repair this test now guards, it cannot

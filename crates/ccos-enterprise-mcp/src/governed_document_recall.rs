@@ -18,10 +18,13 @@
 //! generation (`RecoveredGovernedMemory::rebuild_document_index`), lexical-only unless the
 //! operator injected a CPU encoder (see [`crate::document_ranking`]).
 
-use crate::governed_context_tool::{ResultJsonLimit, MAX_RESULT_JSON_BYTES};
-use crate::governed_qpage_result::{
-    pack_governed_cost_bounded_result, GOVERNED_COST_BOUNDED_RECALL_TOOL,
+pub use crate::document_recall_contract::{
+    governed_document_recall_tool_spec, GOVERNED_DOCUMENT_RECALL_PERMISSION,
+    GOVERNED_DOCUMENT_RECALL_TOOL,
 };
+use crate::document_recall_contract::{GOVERNED_COST_BOUNDED_RECALL_TOOL, MAX_K, MAX_QUERY_BYTES};
+use crate::governed_context_tool::ResultJsonLimit;
+use crate::governed_recall_packing::pack_governed_cost_bounded_result;
 use ccos_enterprise_qpages::AdvancedQPageVariant;
 use std::fmt;
 
@@ -39,12 +42,6 @@ use ccos_enterprise_runtime::{Call, Deployment, Outcome};
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 use serde_json::{json, Value};
 
-pub const GOVERNED_DOCUMENT_RECALL_TOOL: &str = "memory.document_recall";
-pub const GOVERNED_DOCUMENT_RECALL_PERMISSION: &str = "memory.read";
-
-const MAX_QUERY_BYTES: usize = 8192;
-const MAX_K: u64 = 256;
-
 pub fn govern_governed_document_recall(deployment: &mut Deployment) {
     deployment.govern_tool(
         GOVERNED_DOCUMENT_RECALL_TOOL,
@@ -54,26 +51,6 @@ pub fn govern_governed_document_recall(deployment: &mut Deployment) {
         GOVERNED_COST_BOUNDED_RECALL_TOOL,
         GOVERNED_DOCUMENT_RECALL_PERMISSION,
     );
-}
-
-/// MCP schema. The client supplies only text and ceilings: no spaces, no tenant, no policy.
-pub fn governed_document_recall_tool_spec() -> Value {
-    json!({
-        "name": GOVERNED_DOCUMENT_RECALL_TOOL,
-        "description": "Text recall over tenant-governed DocumentMemory (lexical BM25 by default; dense or fused only when the operator configured an encoder, reported in structuredContent.ranking). Spaces come from the durable bootstrap loadout; results must pass governed recall admission (verified assets only); scores never grant authority.",
-        "inputSchema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["query"],
-            "properties": {
-                "query": { "type": "string", "minLength": 1, "maxLength": MAX_QUERY_BYTES },
-                "k": { "type": "integer", "minimum": 1, "maximum": MAX_K },
-                "context_max_items": { "type": "integer", "minimum": 1, "maximum": 256 },
-                "context_max_payload_bytes": { "type": "integer", "minimum": 1, "maximum": 4194304 },
-                "result_max_json_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_RESULT_JSON_BYTES }
-            }
-        }
-    })
 }
 
 #[derive(Debug)]

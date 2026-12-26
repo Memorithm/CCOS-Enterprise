@@ -227,10 +227,11 @@ use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_runtime::{MAX_CELLS_PER_TENANT, MAX_CELL_KEY_BYTES, MAX_CELL_VALUE_BYTES};
 
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
+    request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
     DEFAULT_AUDIT_CAPACITY, MAX_IDENTIFIER_BYTES,
 };
 use ccos_enterprise_qpages::AdvancedQPageVariant;
+use ccos_enterprise_runtime::actor;
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 
 // ─────────────────────────────────────────────────────────────────────────

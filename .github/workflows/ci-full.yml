@@ -30,6 +30,8 @@ jobs:
           git diff --exit-code HEAD -- Cargo.lock
       - name: gateway namespace contract (Hermes/OpenClaw surface)
         run: cargo test -p ccos-enterprise-gateway --release --locked
+      - name: Build conformance libraries without test fixtures
+        run: cargo check --locked --lib -p ccos-enterprise-conformance -p ccos-knowledge-conformance
       - name: Knowledge Plane P0 conformance
         run: |
           cargo test -p ccos-enterprise-knowledge-model -p ccos-enterprise-knowledge -p ccos-enterprise-knowledge-store --release --locked

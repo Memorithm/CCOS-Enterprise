@@ -51,6 +51,7 @@
 
 pub mod decision;
 pub mod document_ranking;
+mod document_recall_contract;
 pub use document_ranking::{
     DocumentRanker, DocumentRankingConfigError, DocumentRankingMode, EncodedDocumentMemory,
     ServedDocumentMemory, ServedIndexMut, SharedEncoder, DEFAULT_FUSED_ALPHA, DEFAULT_FUSED_POOL,
@@ -73,6 +74,7 @@ pub use governed_document_recall::{
 pub mod governed_evidence_tool;
 pub mod governed_purge_tool;
 pub mod governed_qpage_result;
+mod governed_recall_packing;
 pub mod sml_a8_result;
 pub mod sml_a8_worker;
 pub use governed_purge_tool::{

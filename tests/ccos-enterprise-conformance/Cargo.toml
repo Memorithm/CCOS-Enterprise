@@ -8,6 +8,9 @@ publish = false
 description = "The composed Enterprise product path, exercised end to end. The individual crates own their unit tests; this package owns the behaviour that only exists once they are wired together."
 
 [dependencies]
+ccos-enterprise-runtime = { path = "../../crates/ccos-enterprise-runtime" }
+
+[dev-dependencies]
 ccos-enterprise-auth = { path = "../../crates/ccos-enterprise-auth" }
 ccos-enterprise-rbac = { path = "../../crates/ccos-enterprise-rbac" }
 ccos-enterprise-tenancy = { path = "../../crates/ccos-enterprise-tenancy" }
@@ -17,7 +20,6 @@ ccos-enterprise-observability = { path = "../../crates/ccos-enterprise-observabi
 ccos-enterprise-backup = { path = "../../crates/ccos-enterprise-backup" }
 ccos-enterprise-qpages = { path = "../../crates/ccos-enterprise-qpages" }
 ccos-enterprise-admin = { path = "../../crates/ccos-enterprise-admin" }
-ccos-enterprise-runtime = { path = "../../crates/ccos-enterprise-runtime" }
 ccos-enterprise-mcp = { path = "../../crates/ccos-enterprise-mcp" }
 ccos-enterprise-skills = { path = "../../crates/ccos-enterprise-skills" }
 ccos-enterprise-skills-audit = { path = "../../crates/ccos-enterprise-skills-audit" }
@@ -33,7 +35,6 @@ ccos-enterprise-governance = { path = "../../crates/ccos-enterprise-governance",
 ccos-license-server = { path = "../../tools/ccos-license-server" }
 serde_json = "1"
 
-[dev-dependencies]
 # The scenario constructors live behind `test-fixtures` because one of them
 # asserts an identity nobody proved. Enabled here, in dev-dependencies only,
 # so the tests can drive the gates while the shipped build cannot mint an

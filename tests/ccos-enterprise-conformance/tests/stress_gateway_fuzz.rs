@@ -109,13 +109,14 @@ use std::time::Instant;
 
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, AuditRecord, Call, Deployment, Outcome, Refusal,
-    TenantState, DEFAULT_AUDIT_CAPACITY, MAX_IDENTIFIER_BYTES,
+    request, two_tenant_deployment, AuditRecord, Call, Deployment, Outcome, Refusal, TenantState,
+    DEFAULT_AUDIT_CAPACITY, MAX_IDENTIFIER_BYTES,
 };
 use ccos_enterprise_gateway::{
     classify, Disposition, GatewayRequest, ALLOWED_PREFIXES, ALLOWED_TOOLS, FORBIDDEN_PREFIXES,
     FORBIDDEN_TOOLS,
 };
+use ccos_enterprise_runtime::actor;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Harness

@@ -1,7 +1,7 @@
 //! Server-side ranking choice for `memory.document_recall`.
 //!
 //! The served document index is derived and rebuilt from governed assets. By default it is
-//! **lexical-only** (BM25, [`LexicalOnly`] encoder, no vectors): exactly the behaviour shipped in
+//! **lexical-only** (BM25, [`LexicalOnly`](ccos_enterprise_ingest::doc_index::LexicalOnly) encoder, no vectors): exactly the behaviour shipped in
 //! #237. A deployment may inject a CPU [`Encoder`] (e.g. the pure-Rust all-MiniLM-L6-v2 of
 //! `ccos-dense-encoder`, no GPU / CUDA) and select `dense` or `fused` ranking. The chosen mode is
 //! reported honestly in every response (`ranking`, plus `ranking_alpha` / `ranking_pool` when

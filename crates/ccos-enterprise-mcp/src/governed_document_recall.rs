@@ -24,7 +24,7 @@ pub use crate::document_recall_contract::{
 };
 use crate::document_recall_contract::{GOVERNED_COST_BOUNDED_RECALL_TOOL, MAX_K, MAX_QUERY_BYTES};
 use crate::governed_context_tool::ResultJsonLimit;
-use crate::governed_qpage_result::pack_governed_cost_bounded_result;
+use crate::governed_recall_packing::pack_governed_cost_bounded_result;
 use ccos_enterprise_qpages::AdvancedQPageVariant;
 use std::fmt;
 

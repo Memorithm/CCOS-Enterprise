@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "repository": "Memorithm/CCOS-Core",
+  "commit": "9395a9036fcf4d87f3b3e5b8e55f99c33be9761d",
+  "scope": "Method resolution example and measurement note only",
+  "upstream_pr": 41,
+  "files": [
+    {
+      "source": "examples/method_crux.rs",
+      "target": "core/examples/method_crux.rs",
+      "sha256": "eb8aef76501b4fdf71b19bfae213b82e7f4bd4806aa5cf5309fb8ef4e8b0745d",
+      "git_blob": "11726a2cf134165f7d1a46c04ff1aaaae72c1667"
+    },
+    {
+      "source": "docs/MEASUREMENT_method_crux.md",
+      "target": "core/docs/MEASUREMENT_method_crux.md",
+      "sha256": "49425d05b6540c147ab8fba42792d719348874ec18bd040757136f4b0775d43b",
+      "git_blob": "4f0615075cad262d22749f483e0e8c311e7be825"
+    }
+  ]
+}

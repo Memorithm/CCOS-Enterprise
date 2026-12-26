@@ -22,7 +22,7 @@ default builds and hosted CI compile without GPU libraries.
 | `scirust-sciagent` CUDA examples | `cuda_forward_bench`, `cuda_decode`, `gpu_forward_parity` | Transformer forward on CUDA plus a parity harness |
 | `scirust-core/src/embed.rs` | scirust | `EmbeddingEngine` (MiniLLM, mean-pool, L2). Not yet qualified for retrieval |
 | Thor runners | `[self-hosted, Linux, ARM64, scirust-arm64, jetson-thor, internal]` | Jetson Thor CUDA, used by `sciagent-thor-gate.yml` and the `flat-m*-thor` workflows |
-| `scripts/thor_gpu_guard.py` | scirust `docs/THOR_GPU_RESERVATION.md` | Advisory lock on `/dev/nvidia0`, occupancy check, exit 75 if unavailable |
+| [Thor GPU guard](https://github.com/Memorithm/scirust/blob/9943fd881861e6e33a62319997536473e0ee6e1b/scripts/thor_gpu_guard.py) | scirust `docs/THOR_GPU_RESERVATION.md` | Advisory lock on `/dev/nvidia0`, occupancy check, exit 75 if unavailable |
 | RemoteOps | Memorithm/RemoteOps workflows `*-thor*`, `*-dell*` | Bootstraps the Thor and Dell self-hosted runners |
 | Forge | `forge-core/src/bin/run_cuda.rs`, `domains/cuda_kernel.rs` | CUDA kernel assembly and run tooling |
 
@@ -47,22 +47,12 @@ default builds and hosted CI compile without GPU libraries.
    the backend is not `cuda`. RAG ingestion and query encoding reuse the same `Encoder`
    impl.
 
-## RemoteOps / Thor job sketch
+## RemoteOps / Thor job
 
-```yaml
-jobs:
-  dense-encoder-gpu-parity:
-    runs-on: [self-hosted, Linux, ARM64, jetson-thor, internal]
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./crates/ccos-dense-encoder/fetch-model.sh
-      - run: python3 scripts/thor_gpu_guard.py -- cargo test -p ccos-dense-encoder --features gpu-cuda --release -- --include-ignored gpu_parity
-```
-
-`thor_gpu_guard.py` would be vendored from scirust (or invoked from a pinned checkout),
-and exit 75 maps to "resource unavailable". Dell runners only take GPU jobs once a GPU
-label exists for them in RemoteOps.
+The [parity workflow](../.github/workflows/dense-encoder-cuda-thor.yml)
+downloads the guard at the pinned scirust revision into the runner's temporary
+directory. Exit 75 indicates that the resource is unavailable. The model
+directories must already exist on the runner.
 
 ## Implemented: `gpu-cuda` feature (CUDA encode)
 
@@ -141,9 +131,11 @@ as evidence yet.
 2. On Thor, as a dedicated non-root user, in a new directory (for example
    `/opt/actions-runner-ccos`; do not reuse the scirust runner directory):
    ```bash
-   ./config.sh --url https://github.com/Memorithm/CCOS-Enterprise --token <TOKEN> \
+   # Run from the extracted GitHub Actions runner directory.
+   runner_dir="$PWD"
+   "$runner_dir/config.sh" --url https://github.com/Memorithm/CCOS-Enterprise --token <TOKEN> \
      --name thor-ccos-arm64-01 --labels jetson-thor,internal --unattended
-   sudo ./svc.sh install && sudo ./svc.sh start
+   sudo "$runner_dir/svc.sh" install && sudo "$runner_dir/svc.sh" start
    ```
    `self-hosted, Linux, ARM64` are added automatically, which matches the workflow's
    `runs-on: [self-hosted, Linux, ARM64, jetson-thor, internal]`.

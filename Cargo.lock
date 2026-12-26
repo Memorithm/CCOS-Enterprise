@@ -168,7 +168,6 @@ dependencies = [
 name = "ccos-enterprise-approval"
 version = "0.1.0-pre"
 dependencies = [
- "ccos-enterprise-rbac",
  "ccos-enterprise-tenancy",
  "serde",
  "serde_json",

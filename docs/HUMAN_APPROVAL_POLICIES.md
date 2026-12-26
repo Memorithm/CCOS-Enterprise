@@ -40,7 +40,7 @@ describes the durable engine that makes it a real product behavior
   a restart never silently drops either; a corrupt ledger refuses restore.
 - **Where the gate is enforced — read before integrating**: `admit` does
   **not** evaluate the tool-approval gate. This is deliberate and pinned by
-  the conformance suite (`tests/human_approval.rs`): an approval authorizes
+  the conformance suite ([human approval tests](../tests/ccos-enterprise-conformance/tests/human_approval.rs)): an approval authorizes
   one *artifact* (a SHA-256 of what the call would change), and only the
   code that knows the artifact can name it. Enforcement therefore lives at
   each governed mutation site — retention-policy saves, model-allowlist

@@ -9,12 +9,12 @@ aucun claim de performance. (Historique : contrat livré en #241 avec backend in
   `icm-rank`, même schéma de pin que `octasoma`. `deny.toml` : dépôt git autorisé + exception
   licence PolyForm-Noncommercial pour `sml-core` (comme `scirust-license`).
 - Feature `sml-backend = ["concurrent-arm", "dep:sml-core"]`, défaut off. Sans elle, rien ne change
-  vs #241 : seul `UnavailableSmlRetrieval` existe (test `tests/feature_off.rs`).
+  vs #241 : seul `UnavailableSmlRetrieval` existe (test [`feature_off.rs`](../../crates/ccos-enterprise-sml-retrieval/tests/feature_off.rs)).
 - `SmlSignaturePageAdapter` : un `SignaturePageRanker` par tenant (isolation par index),
   conversion `RankedList` → `SmlRetrievalCandidate`, filtrage loadout avant troncature `k`,
   scores non finis refusés, vérification `arm_id == sml-grok-icm-concurrent`, statut
   `NotBeirValidated` propagé (`validation_status()`, `last_validation_status()`). Passe ensuite par
-  `GovernedSmlRetrieval` et `admit_governed_recall` (tests `tests/sml_backend.rs`, corpus jouet :
+  `GovernedSmlRetrieval` et `admit_governed_recall` (tests [`sml_backend.rs`](../../crates/ccos-enterprise-sml-retrieval/tests/sml_backend.rs), corpus jouet :
   tests de contrat, pas de qualité).
 - Sélecteur MCP `memory.document_recall` : **non branché**.
 - Étape suivante : campagne BEIR selon la prereg SML #761 (`6fe51bee`), seuils figés avant run,

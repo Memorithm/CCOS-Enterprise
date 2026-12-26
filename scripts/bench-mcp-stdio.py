@@ -13,6 +13,7 @@ import json
 import math
 import os
 import selectors
+import signal
 import subprocess
 import sys
 import tempfile
@@ -186,10 +187,30 @@ def stop_process(process: subprocess.Popen) -> int:
             return process.wait(timeout=2)
 
 
-def run_benchmark(command: list[str], requests, repetitions: int, timeout: float) -> dict:
+def check_deepseek(command: list[str]) -> None:
+    """Probe the adapter on a separate server before starting any timers."""
+    probe = Path(__file__).resolve().parents[1] / "adapters/deepseek-harness/check.js"
+    with subprocess.Popen(
+        ["node", str(probe), "--stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ) as process:
+        try:
+            process.communicate(json.dumps(command).encode(), timeout=12)
+        except subprocess.TimeoutExpired as exc:
+            # The client also owns a server. Bound both, even if the server ignores EOF.
+            os.killpg(process.pid, signal.SIGKILL)
+            raise BenchError("DeepSeek stdio preflight timed out") from exc
+        require(process.returncode == 0, "DeepSeek stdio preflight failed")
+
+
+def run_benchmark(command: list[str], requests, repetitions: int, timeout: float,
+                  *, deepseek_preflight: bool = False) -> dict:
     require(1 <= repetitions <= MAX_REPETITIONS, "invalid repetitions")
     require(0 < timeout <= 300, "invalid response timeout")
     require(0 < len(requests) * repetitions <= MAX_ATTEMPTS, "total request attempt ceiling exceeded")
+    if deepseek_preflight:
+        check_deepseek(command)
     samples = []
     attempt_samples = []
     first_request_samples = []
@@ -312,11 +333,16 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--timeout-seconds", type=float, default=30.0)
+    parser.add_argument("--deepseek-preflight", action="store_true",
+                        help="check the DeepSeek MCP handshake and recall catalogue before timing")
     args = parser.parse_args()
     try:
         command, command_hash = load_command(args.command_json)
         requests, request_hash = load_requests(args.requests)
-        report = run_benchmark(command, requests, args.repetitions, args.timeout_seconds)
+        report = run_benchmark(command, requests, args.repetitions, args.timeout_seconds,
+                               deepseek_preflight=args.deepseek_preflight)
+        if args.deepseek_preflight:
+            report["deepseek_preflight"] = "passed"
         report["command_json_sha256"] = command_hash
         report["requests_sha256"] = request_hash
         args.output.write_text(json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")

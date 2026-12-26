@@ -2,6 +2,7 @@ name: MCP stdio benchmark harness
 on:
   pull_request:
     paths:
+      - 'adapters/deepseek-harness/**'
       - 'scripts/bench-mcp-stdio.py'
       - 'scripts/test-mcp-stdio-bench.py'
       - 'docs/GOVERNED_MCP_FULLSTACK_BENCHMARK.md'
@@ -14,4 +15,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+      - name: Check DeepSeek discovery over stdio
+        run: |
+          echo '["node","adapters/deepseek-harness/test/fake-mcp-server.mjs"]' |
+            node adapters/deepseek-harness/check.js --stdio
       - run: python3 scripts/test-mcp-stdio-bench.py

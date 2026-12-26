@@ -71,6 +71,13 @@ deterministic CCOS core, but generated-code execution fails closed.
 The Jetson GPU is deliberately unavailable to untrusted Forge/DGM candidates.
 No production profile in this repository mounts NVIDIA device nodes.
 
+When built with `--features llm,slhav2`, `ccos doctor` performs a HOT → WARM
+→ HOT round trip on one disposable page. A backend error, a wrong state or a
+failure to reduce the page footprint returns status 1 before reporting readiness.
+The check never opens a workspace or changes the embedding license policy. The
+JSON feature flag keeps its existing meaning. Builds without `slhav2` skip the
+probe and its dependency.
+
 `ccos doctor` (or `ccos doctor --json` for machines) prints, e.g.:
 
 ```

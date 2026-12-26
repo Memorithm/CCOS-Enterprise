@@ -39,6 +39,10 @@ jobs:
       - name: Syntax
         working-directory: adapters/deepseek-harness
         run: npm run check
+      - name: Check installed plugin registration without a user outbox
+        run: |
+          echo '["node","adapters/deepseek-harness/test/fake-mcp-server.mjs"]' |
+            timeout 15s node adapters/deepseek-harness/check.js --plugin
       - name: Unit and stdio protocol tests
         working-directory: adapters/deepseek-harness
         run: npm test

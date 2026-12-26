@@ -165,11 +165,42 @@ impl DoctorOpts {
     }
 }
 
+/// Exercise one ephemeral page on builds with the optional memory runtime.
+/// Only backend-neutral states cross the adapter boundary. No user pages or
+/// license-gated embedding settings are read or changed.
+#[cfg(feature = "slhav2")]
+fn check_memory_runtime() -> CliResult {
+    use ccos_memory_runtime::backend::slha_adapter::SlhaAdapter;
+    use ccos_memory_runtime::telemetry::MemoryState;
+    use ccos_memory_runtime::traits::MemoryProvider;
+    use ccos_memory_runtime::AlignedMemoryPage;
+
+    let failure = |err| CliError::fail(format!("memory runtime self-check failed: {err:?}"));
+    let mut provider = SlhaAdapter::with_capacity(1);
+    provider.upsert(AlignedMemoryPage::new(0));
+    let before = provider.state(0).map_err(failure)?;
+    let result = provider.compress(0).map_err(failure)?;
+    let after = provider.state(0).map_err(failure)?;
+    provider.restore(0).map_err(failure)?;
+    let restored = provider.state(0).map_err(failure)?;
+    if (before, after, restored) != (MemoryState::Hot, MemoryState::Warm, MemoryState::Hot)
+        || result.bytes_after >= result.bytes_before
+    {
+        return Err(CliError::fail(
+            "memory runtime failed its compression cycle",
+        ));
+    }
+    Ok(())
+}
+
 /// `ccos doctor [--json]` — a **deployment self-check**: version, build profile, target, compiled
 /// features, active parser, license tier / vendor-key status, MCP readiness, and actionable warnings
 /// (debug build, missing feature, placeholder key, unverified token). Pure and read-only — the first
 /// thing to run after installing on a server. See `docs/DEPLOYMENT.md`.
 fn run_doctor(opts: &DoctorOpts) -> CliResult {
+    #[cfg(feature = "slhav2")]
+    check_memory_runtime()?;
+
     let now = ccos_core::license::now_unix();
     let licensing = ccos_core::license::Licensing::detect(now);
     let pro = matches!(licensing.tier(now), ccos_core::license::Tier::Pro);
@@ -283,6 +314,8 @@ fn run_doctor(opts: &DoctorOpts) -> CliResult {
         yn(f_learned),
         yn(f_mimalloc)
     );
+    #[cfg(feature = "slhav2")]
+    println!("  memory       runtime compression cycle passed");
     println!(
         "  mcp          {}",
         if f_llm {

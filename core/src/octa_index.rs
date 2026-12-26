@@ -15,7 +15,7 @@
 //! region is known, and the anchors it returns are node URIs the caller expands through the
 //! causal graph as usual (the window assembly, budgets, and event log are untouched).
 //!
-//! The quarantine boundary, stated plainly (same contract as [`crate::neural_embed`]):
+//! The quarantine boundary also applies to the optional `neural_embed` module:
 //!
 //! - **Off by default.** `cargo build` compiles none of this; the feature pulls the `octasoma`
 //!   crate (`#![forbid(unsafe_code)]`, one dependency), pinned to a reviewed rev.

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "Memorithm/CCOS-Core",
-  "commit": "9395a9036fcf4d87f3b3e5b8e55f99c33be9761d",
+  "commit": "ed921487cc9c48c99c1ec6458767935a09a2aca9",
   "scope": "Method resolution example and measurement note only",
   "upstream_pr": 41,
   "files": [

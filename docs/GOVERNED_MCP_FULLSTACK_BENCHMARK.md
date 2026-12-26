@@ -64,3 +64,17 @@ citation fidelity, unsupported claims, abstention and regressions. Independently
 compare resident versus SSD-backed operation; a process restart does not prove a
 physical cold SSD read. No claim of superiority or 8M-token inference follows
 from a synthetic stdio fixture, registry test, or a storage-only measurement.
+
+## Optional DeepSeek transport check
+
+Add `--deepseek-preflight` on Linux with Node 22.19 or 24+ to start one
+additional instance of the reviewed command before measuring. The adapter's
+stdio client initializes MCP, sends the initialized notification and checks
+that discovery advertises `memory.recall`. It calls no tool. Failure or a
+12-second deadline stops the run before sampling. The server may warm caches
+during discovery. Compare runs with identical settings.
+
+The default path requires only Python. With the option enabled the report
+adds `"deepseek_preflight": "passed"`. The timed Python exchanges still check
+the original IDs, frame boundaries and canonical result receipts. Discovery
+alone says nothing about authorization or recall quality.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -156,8 +157,52 @@ def test_total_attempt_limit_checked_before_spawning():
         pass
 
 
+def test_deepseek_preflight_is_opt_in_and_outside_timed_requests():
+    server = r"""
+import json, sys
+for line in sys.stdin:
+    frame = json.loads(line)
+    with open(sys.argv[1], "a") as log:
+        print(frame["method"], file=log)
+    if "id" not in frame:
+        continue
+    result = {}
+    if frame["method"] == "initialize":
+        assert frame["params"]["clientInfo"]["name"] == "@memorithm/ccos-deepseek-harness"
+    if frame["method"] == "tools/list":
+        result = {"tools": [{"name": sys.argv[2]}]}
+    print(json.dumps({"jsonrpc":"2.0", "id":frame["id"], "result":result}), flush=True)
+"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        log, cmd, data, out = (root / name for name in ("log", "cmd", "data", "out"))
+        data.write_bytes(requests()[0][1])
+        cli = [sys.executable, str(SCRIPT), "--command-json", cmd, "--requests", data,
+               "--output", out, "--repetitions", "1"]
+        argv = [sys.executable, "-u", "-c", server, str(log)]
+        cmd.write_text(json.dumps(argv + ["memory.recall"]))
+        subprocess.run(cli, check=True, timeout=20)
+        assert log.read_text().splitlines() == ["ping"]
+        assert "deepseek_preflight" not in json.loads(out.read_text())
+        cli.append("--deepseek-preflight")
+        log.unlink()
+        subprocess.run(cli, check=True, timeout=20)
+        assert log.read_text().splitlines() == [
+            "initialize", "notifications/initialized", "tools/list", "ping",
+        ]
+        report = json.loads(out.read_text())
+        assert report["deepseek_preflight"] == "passed" and report["attempt_samples"] == 1
+        log.unlink()
+        out.unlink()
+        cmd.write_text(json.dumps(argv + ["private-name"]))
+        failed = subprocess.run(cli, capture_output=True, timeout=20)
+        assert failed.returncode == 2 and b"private-name" not in failed.stderr
+        assert not out.exists() and "ping" not in log.read_text()
+
+
 if __name__ == "__main__":
     tests = [
+        test_deepseek_preflight_is_opt_in_and_outside_timed_requests,
         test_success_records_every_request_and_restart_probe,
         test_response_id_mismatch_is_preserved_as_failure,
         test_request_loader_refuses_duplicate_ids,

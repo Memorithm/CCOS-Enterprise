@@ -1,7 +1,8 @@
 # Offline launch checks
 
-Run `scripts/smoke-executables.sh` and `scripts/smoke-campaigns.sh` from a
-Linux checkout with the pinned Rust toolchain and dependencies available.
+Run `scripts/smoke-executables.sh`, `scripts/smoke-campaigns.sh` and
+`scripts/smoke-core-profiles.sh` from a Linux checkout with the pinned
+Rust toolchain and dependencies available.
 The tests use disposable directories. Elapsed times and synthetic rankings
 from these jobs are unsuitable for comparing implementations.
 
@@ -13,6 +14,7 @@ from these jobs are unsuitable for comparing implementations.
 | Both vendor license utilities | Empty argument vector with an empty credential environment. Require usage, status 2 and no standard output. |
 | Neural versus LSA | An invalid endpoint scheme exercises the offline refusal and deterministic comparison. |
 | SciRust versus RAG and batch replay | Run synthetic fixtures to completion. The replay example asserts equal node and edge counts. |
+| Core profiles | Use a separate release build with a two-minute limit per program. Check the eager and batch ingestion rows, all five recall strategies, the constant-size causal cone and compression tuning output. |
 
 ## Compile-only examples
 
@@ -21,9 +23,8 @@ The workflow checks these examples without launching their workloads.
 - The eleven historical ingest-guard FPR campaigns through v11 validate
   frozen input digests. Later variants also train or write models. Missing
   inputs trip assertions. Keep those data and output contracts intact.
-- Compression, causal scaling, cold count, cold RAM, ingestion profiling and
-  recall latency use fixed source, graph, disk or timing workloads without
-  a bounded fixture argument.
+- Cold count and cold RAM spill large graphs to disk without a small fixture
+  argument. Keep these storage measurements on a dedicated machine.
 - The sufficient-condition experiment writes fixed shared temporary files.
   The injection trainer writes the model inside the checkout.
 

@@ -3,6 +3,10 @@ on:
   pull_request:
     paths:
       - 'core/**'
+      - 'crates/ccos-dense-encoder/**'
+      - 'crates/ccos-enterprise-docmemory/**'
+      - 'crates/ccos-enterprise-sml-retrieval/**'
+      - 'scripts/smoke-campaigns.sh'
       - 'crates/ccos-enterprise-mcp/**'
       - 'tools/ccos-license-server/**'
       - 'Cargo.*'
@@ -12,6 +16,10 @@ on:
     branches: [main]
     paths:
       - 'core/**'
+      - 'crates/ccos-dense-encoder/**'
+      - 'crates/ccos-enterprise-docmemory/**'
+      - 'crates/ccos-enterprise-sml-retrieval/**'
+      - 'scripts/smoke-campaigns.sh'
       - 'crates/ccos-enterprise-mcp/**'
       - 'tools/ccos-license-server/**'
       - 'Cargo.*'
@@ -47,6 +55,8 @@ jobs:
               raise SystemExit(f"Missing upstream files: {paths}")
           PY
       - run: scripts/smoke-executables.sh
+      - name: Exercise local campaign and refusal paths
+        run: scripts/smoke-campaigns.sh
       - name: Check rounding in the optional CLI evaluation harness
         shell: bash
         run: |

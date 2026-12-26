@@ -99,6 +99,18 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
       - run: cargo test --workspace --locked
+      - name: Import and query an encrypted corpus
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          printf '%s\n' '{"name":"sea","text":"The lighthouse is in Brest."}' '{"name":"land","text":"The station is in Lyon."}' > "$work/docs.jsonl"
+          printf '%s\n' '{"question":"lighthouse","name":"sea","start":0,"end":27,"answers":["Brest"]}' > "$work/questions.jsonl"
+          cargo run --locked -p ccos-enterprise-corpus --example retrieval_benchmark -- \
+            "$work/store" "$work/docs.jsonl" "$work/questions.jsonl" | tee "$work/results"
+          grep -F 'corpus: 2 sources,' "$work/results"
+          grep -F '1 questions, 100.0% in the first 1,' "$work/results"
       # Exercise non-default identity mechanisms, including the empty combination.
       - name: identity verifier (non-default features)
         run: |

@@ -549,6 +549,22 @@ fn damage(path: &Path) {
 }
 
 #[test]
+fn verification_reads_the_segment_again_even_after_a_cached_search() {
+    let store = Store::new();
+    store.import(vec![Input::text("a.md", "Where is the lighthouse?")], true);
+    let corpus = store.corpus();
+    let hits = corpus.search(SearchRequest::new("lighthouse", 1)).unwrap();
+    assert_eq!(hits[0].name, "a.md");
+    corpus.verify().unwrap();
+
+    // Keep this reader and its warm page cache alive across the change.
+    let files = store.files();
+    assert_eq!(files.len(), 1);
+    damage(files.first().unwrap());
+    assert!(matches!(corpus.verify(), Err(CorpusError::Damaged(_))));
+}
+
+#[test]
 fn damage_is_detected_and_a_lost_manifest_is_replaced_by_its_copy() {
     let store = Store::new();
     store.import(vec![Input::text("a.md", prose(1, 30_000))], true);

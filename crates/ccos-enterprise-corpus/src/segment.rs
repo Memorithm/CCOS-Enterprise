@@ -12,8 +12,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::container::{ContainerKey, ContainerWriter, PAGE};
+use crate::pages::Pages;
 use crate::text::{for_each_term, passages, Outline};
-use crate::{CorpusError, Pages};
+use crate::CorpusError;
 
 /// A segment is closed when it holds this many sources, or enough text.
 pub(crate) const MAX_SOURCES: usize = 65_536;

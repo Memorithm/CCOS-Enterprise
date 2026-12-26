@@ -162,3 +162,21 @@ npm test
 
 The Rust transport is covered by workspace fmt, clippy, debug/release tests and
 security workflows.
+
+## Local adapter diagnostics
+
+From the repository root, pipe a reviewed JSON command array to the package
+executable. For an offline check use the fixture below.
+
+```sh
+echo '["node","adapters/deepseek-harness/test/fake-mcp-server.mjs"]' |
+  timeout 15s node adapters/deepseek-harness/check.js --plugin
+```
+
+The `--stdio` mode checks the transport and presence of `memory.recall`.
+The `--plugin` mode loads the package export, requires registration of every
+governed read and all three session hooks, then checks disposal. It uses a
+fresh temporary outbox with capture and automatic recall disabled. Both modes
+start the supplied server and discover tools without invoking them. This is
+a local registration check. The pinned rc.7 host build and authenticated
+Rust transport tests remain separate.

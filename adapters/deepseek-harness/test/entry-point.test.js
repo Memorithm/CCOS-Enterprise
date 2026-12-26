@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -57,4 +58,46 @@ test('installed entry registers governed tools, calls stdio with session identit
   }
   assert.equal(tools.size, 0)
   assert.equal(hooks.size, 0)
+})
+
+test('disabled plugin does not spawn a server, open an outbox or register tools', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ccos-disabled-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dispose = await apply({
+    tools: { register: assert.fail },
+    on: assert.fail,
+  }, {
+    enabled: false, command: join(root, 'missing'), stateDir: join(root, 'outbox'),
+    failOnStartupError: true,
+  })
+  await dispose()
+  assert.deepEqual(await readdir(root), [])
+})
+
+test('plugin diagnostic requires the full catalogue and never calls tools or drains user state', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ccos-check-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const run = (mode, ...args) => spawnSync(process.execPath, [
+    fileURLToPath(new URL('../check.js', import.meta.url)), mode,
+  ], {
+    input: JSON.stringify([process.execPath, ...args]),
+    env: { ...process.env, DSH_HOME: root, TMPDIR: root, FAKE_MCP_LOG: join(root, 'calls') },
+    timeout: 10_000, encoding: 'utf8',
+  })
+  const fixture = fileURLToPath(new URL('./fake-mcp-server.mjs', import.meta.url))
+  const ok = run('--plugin', fixture)
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.match(ok.stdout, /plugin check passed/)
+  const server = result => `
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id } = JSON.parse(line)
+      if (id) console.log(JSON.stringify({ jsonrpc: '2.0', id, result: ${JSON.stringify(result)} }))
+    })
+  `
+  const incomplete = server({ tools: [{ name: 'memory.recall' }] })
+  assert.equal(run('--stdio', '-e', incomplete).status, 0)
+  assert.equal(run('--plugin', '-e', incomplete).status, 1)
+  // Invalid initialization must close the still-running child before returning.
+  assert.equal(run('--plugin', '-e', server(null)).status, 1)
+  assert.deepEqual(await readdir(root), [])
 })

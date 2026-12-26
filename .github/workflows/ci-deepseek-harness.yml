@@ -39,6 +39,10 @@ jobs:
       - name: Syntax
         working-directory: adapters/deepseek-harness
         run: npm run check
+      - name: Check installed plugin registration without a user outbox
+        run: |
+          echo '["node","adapters/deepseek-harness/test/fake-mcp-server.mjs"]' |
+            timeout 15s node adapters/deepseek-harness/check.js --plugin
       - name: Unit and stdio protocol tests
         working-directory: adapters/deepseek-harness
         run: npm test
@@ -64,6 +68,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build authenticated Enterprise MCP server
         run: cargo build -p ccos-enterprise-mcp --bin ccos-enterprise-mcp-server
+      - name: Pin both Core catalogues and the fixed Enterprise boundary
+        run: |
+          CCOS_TEST_CORE_TOOLS=16 cargo test --locked -p ccos-enterprise-mcp --test core_catalogue_contract
+          CCOS_TEST_CORE_TOOLS=17 cargo test --locked -p ccos-enterprise-mcp --features ccos-core/octasoma --test core_catalogue_contract
       - name: Exercise adapter transport against real Rust server
         env:
           CCOS_REAL_MCP_SERVER: ${{ github.workspace }}/target/debug/ccos-enterprise-mcp-server

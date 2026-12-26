@@ -17,6 +17,11 @@ fi
 grep '^ccos-memory-runtime ' "$work/opt-in"
 cargo run --locked -p ccos-memory-runtime --example slha_backend
 
+# Check the actual Core consumer with and without the optional runtime.
+cargo build --locked -p ccos-core --bin ccos --features llm,slhav2
+timeout 15s env -i PATH="$PATH" HOME="$work" "$bin/ccos" doctor > "$work/doctor-on"
+grep -F 'runtime compression cycle passed' "$work/doctor-on"
+
 # These examples use embedded fixtures or read Core's own src/ directory.
 examples=(
     --example call_crux
@@ -50,6 +55,12 @@ examples=(
     --example time_travel
 )
 cargo build --locked -p ccos-core --features llm,octasoma --bin ccos --bin ccos-migrate "${examples[@]}"
+timeout 15s env -i PATH="$PATH" HOME="$work" "$bin/ccos" doctor > "$work/doctor-off"
+grep -F 'deployment self-check' "$work/doctor-off"
+if grep -Fq 'runtime compression cycle passed' "$work/doctor-off"; then
+    echo 'Unexpected memory runtime in the non-slhav2 CLI' >&2
+    exit 1
+fi
 cargo build --locked -p ccos-enterprise-mcp -p ccos-license-server \
     --bin ccos-enterprise --bin ccos-enterprise-gen-token --bin ccos-sml-a8-worker \
     --bin ccos-license-admin --bin ccos-license-server

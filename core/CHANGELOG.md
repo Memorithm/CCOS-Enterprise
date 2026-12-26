@@ -8,6 +8,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `ccos doctor` checks a disposable page on builds with the optional
+  `slhav2` memory runtime. Default builds and JSON fields stay unchanged.
+
 - **Content-addressed embedding cache (`ccos::embed_cache::CachedEmbedder`,
   `octasoma` feature)** — the documented follow-up of the Pro semantic tier:
   wrap ANY `octasoma::Embedder` (notably the local `OllamaEmbedder`) and

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import {
   createPrivateKey,
   createPublicKey,
@@ -9,6 +10,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import { StdioMcpClient } from '../mcp-stdio.js'
 
@@ -192,6 +194,23 @@ function malformedL1Capture() {
     '```',
   ].join('\n')
 }
+
+test('both diagnostics accept the authenticated Rust catalogue', { skip: !serverPath }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'ccos-dsh-diagnostics-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { env } = clientFor(root, identityFixture())
+  const check = fileURLToPath(new URL('../check.js', import.meta.url))
+  for (const mode of ['stdio', 'plugin']) {
+    const result = spawnSync(process.execPath, [check, `--${mode}`], {
+      input: JSON.stringify([serverPath]),
+      env: { ...env, HOME: root, TMPDIR: root },
+      encoding: 'utf8',
+      timeout: 15_000,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), `DeepSeek ${mode} check passed`)
+  }
+})
 
 test(
   'DSH stdio client reaches the real governed Rust server and durable Core state',

@@ -62,7 +62,10 @@ export async function apply(ctx, rawConfig = {}) {
     connected = true
   } catch (error) {
     ctx.logger?.warn?.(`ccos-enterprise-memory: startup connection failed: ${error?.message || String(error)}`)
-    if (config.failOnStartupError) throw error
+    if (config.failOnStartupError) {
+      await bridge.dispose()
+      throw error
+    }
     await outbox.init()
   }
 

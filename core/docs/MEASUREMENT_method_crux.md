@@ -24,9 +24,9 @@ Two halves, both **resolve-uniquely-or-skip**:
   and a single-segment struct literal `let x = Foo { .. }`. A **PascalCase-head** guard separates a
   type `Foo::new()` from a module function `foo::new()`; generic params and std wrappers (`Box`,
   `Vec`, …) are excluded; and a name bound to two types, re-`let`, or reassigned is **poisoned**
-  (dropped). A bare-ident receiver with a known type emits a `Foo::bar` callee — anything else is
-  dropped, never guessed (a wrong type would mint a *false* edge, strictly worse than the data-ref
-  case where a wrong guess only ever drops one).
+  (dropped). The parser also follows concrete call results. For example,
+  `Widget::new().render()` has a concrete receiver in this fixture. A call whose
+  return type cannot be established contributes no receiver type.
 - **Resolve `Foo::bar`** (`MemoryGraph::resolve_symbol_calls`): a `(type, method) → symbol` index,
   built from each `impl Foo { fn bar }`, with per-bucket **cardinality** so a type name shared by two
   impls is ambiguous and skipped. A 2-segment `A::b` callee resolves *both* interpretations —
@@ -47,22 +47,19 @@ A wrong inference is then a concrete, assertable false edge — not a silent mis
 | caller | receiver idiom | resolves to | correct |
 |---|---|---|:---:|
 | `drive_ctor` | `let w = Widget::new()` | `Widget::render` | ✅ |
+| `drive_chain` | `Widget::new().render()` | `Widget::render` | ✅ |
 | `drive_param` | `fn(g: Gadget)` | `Gadget::render` | ✅ |
 | `drive_annot` | `let g: Gadget = Gadget::new()` | `Gadget::render` | ✅ |
 
-**precision 100 % (3/3), zero cross-type false edges** — with the twin present, any mis-inference
+**precision 100 % (4/4), zero cross-type false edges** — with the twin present, any mis-inference
 would link `drive_ctor → Gadget::render` (or its mirror) and the example asserts it does not. A flat
 `sym:<file>:render` index sees an ambiguous name (`render` on two types) and recovers **none** of
-these; the `(type, method)` index recovers all three because the inferred receiver type disambiguates.
+these; the `(type, method)` index recovers all four because the inferred receiver type disambiguates.
 
-## Scope & the honest recall holes
+## Scope
 
-Precision is the headline; recall is deliberately bounded. The example lists the forms #23 **skips by
-design** — a method-chain receiver `f().bar()` (receiver is a call, not a bare ident), a trait-object
-`&dyn Tr` (no single concrete type), a generic `T`, fields `self.field.bar()`, and reassigned or
-shadowed bindings. Skipping these is correct-by-policy: a wrong guess would mint a false call edge.
-Cross-crate / same-final-name type homonyms also skip (the index keys on the final type segment), and
-a method whose impl file is not re-ingested in a partial post-load resolve may drop until a full
-replay — both precision-safe (a dropped edge, never a false one). The result is the trade the rest of
-the call graph makes: **resolve uniquely or skip**, so the structure the agent follows is always
-trustworthy.
+The two negative controls exercise a trait object (`&dyn Draw`) and a generic
+parameter (`T: Draw`). Neither identifies a unique concrete receiver. The
+example asserts the four expected edges and rejects every other edge to
+`render`, including either of the two ambiguous calls. These counts apply
+only to the fixture with the default AST parser.

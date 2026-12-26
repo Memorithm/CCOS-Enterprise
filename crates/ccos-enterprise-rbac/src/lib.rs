@@ -25,15 +25,15 @@ pub struct Role {
 /// deployment-global across organizations: every org's `agent-7` shared one
 /// assignment row, so provisioning `agent-7` in org A granted org B's
 /// `agent-7` whatever org A's administrator intended. Identities are proved
-/// as `(org, actor)` pairs — [`ccos_enterprise_auth::AuthenticatedActor`]
+/// as `(org, actor)` pairs — `ccos_enterprise_auth::AuthenticatedActor`
 /// carries both — and the book keys on both or it keys on a name.
 ///
 /// The wire form is a **row list**, not a map keyed by the tuple: JSON object
 /// keys must be strings, and a snapshot that cannot be written is worse than
 /// one that needs a few lines more. [`Deserialize`] still reads the legacy
-/// `actor → roles` map shape so pre-org snapshots load — see
-/// [`AssignmentRows::Legacy`] for the deliberate fail-closed reading of those
-/// rows.
+/// `actor → roles` map so pre-org snapshots load. Legacy rows have no
+/// organization and grant no access until an operator assigns roles to
+/// the scoped principal with [`RoleBook::assign`].
 #[derive(Debug, Clone, Default)]
 pub struct RoleBook {
     roles: BTreeMap<String, Role>,

@@ -63,6 +63,7 @@ fn main() {
     // Ground truth: which (caller → render) edges SHOULD exist, by the source semantics.
     let truth: Vec<(String, String)> = [
         ("drive_ctor", "widget"),
+        ("drive_chain", "widget"),
         ("drive_param", "gadget"),
         ("drive_annot", "gadget"),
     ]
@@ -106,7 +107,6 @@ fn main() {
     );
 
     println!("\n  Deliberately skipped (precision-preserving recall holes — never a false edge):");
-    println!("    drive_chain    Widget::new().render()   receiver is a CALL, not a bare ident");
     println!(
         "    via_trait_obj  d: &dyn Draw             trait object has no single concrete type"
     );
@@ -115,7 +115,7 @@ fn main() {
     println!(
         "\n  → A flat `sym:<file>:render` index is ambiguous (render lives on Widget AND Gadget) and\n\
          skips. #23 infers each receiver's concrete type from syntax and resolves `Type::render` via the\n\
-         (type, method) index, unique-or-skip: drive_ctor→Widget, drive_param/annot→Gadget — the twin\n\
+         (type, method) index, unique-or-skip: drive_ctor/chain→Widget, drive_param/annot→Gadget — the twin\n\
          proving zero cross-type false edges. Deterministic, replay == live, eager ≡ batch.\n\
          See docs/MEASUREMENT_method_crux.md."
     );

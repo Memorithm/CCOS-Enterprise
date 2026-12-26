@@ -189,7 +189,7 @@ pub const DEFAULT_REPLAY_MEMORY: usize = 65_536;
 /// deployment whose operator had not thought about the knob — admitted the
 /// same `request_id` twice, executed the effect twice and billed twice.
 /// Replaying is the one thing `request_id` exists to prevent, so the floor is
-/// now a real bound, not a switch. See [`Deployment::remember`] for the
+/// now a real bound, not a switch. See [`Deployment::with_replay_memory`] for the
 /// per-tenant fairness rule.
 pub const MIN_REPLAY_MEMORY_PER_TENANT: usize = 4;
 
@@ -701,9 +701,8 @@ impl Deployment {
     /// Bound the replay memory: how many decided `request_id`s this
     /// deployment remembers for idempotency.
     ///
-    /// The bound is shared fairly between tenants — see
-    /// [`Deployment::remember`] — so a small value on a multi-tenant edge
-    /// deployment still protects every tenant's retries.
+    /// Each tenant has its own queue. When it exceeds its share of the
+    /// budget, the deployment evicts that tenant's oldest request IDs first.
     ///
     /// **Zero no longer disables the gate.** A capacity of `0` used to switch
     /// replay suppression off entirely, which is the one thing `request_id`

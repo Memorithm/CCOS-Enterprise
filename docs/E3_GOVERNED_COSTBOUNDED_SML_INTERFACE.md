@@ -39,7 +39,7 @@ input tokens, and reserved output tokens are separate measurements.
 
 The pinned SML-GENIUS A17 source at
 `9303eaf7565d9916ee63c7b7d72c6715d978ddc7`,
-`crates/sml-tutor/src/bin/sml-tutor-a5/a8.rs::Worker::query`
+[`Worker::query` in A8](https://github.com/Memorithm/SML-GENIUS/blob/9303eaf7565d9916ee63c7b7d72c6715d978ddc7/crates/sml-tutor/src/bin/sml-tutor-a5/a8.rs#L336)
 (blob `6489e3329a9b40f3dc074d4f3bbe250c9a41be85`) sends a local
 posting-list query and receives up to 16 known local integer IDs and finite
 positive scores. The new `sml_a8_result::ResultBinding` is a pure consumer

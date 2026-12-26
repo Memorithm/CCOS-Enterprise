@@ -1,0 +1,57 @@
+name: Offline executable smoke tests
+on:
+  pull_request:
+    paths:
+      - 'core/**'
+      - 'crates/ccos-enterprise-mcp/**'
+      - 'tools/ccos-license-server/**'
+      - 'Cargo.*'
+      - 'scripts/smoke-executables.sh'
+      - '.github/workflows/ci-executable-smokes.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'core/**'
+      - 'crates/ccos-enterprise-mcp/**'
+      - 'tools/ccos-license-server/**'
+      - 'Cargo.*'
+      - 'scripts/smoke-executables.sh'
+      - '.github/workflows/ci-executable-smokes.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Verify the two files imported from CCOS Core
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          origin = json.loads(Path("core/UPSTREAM_CCOS_METHOD_CRUX.json").read_text())
+          paths = {"examples/method_crux.rs", "docs/MEASUREMENT_method_crux.md"}
+          for entry in origin["files"]:
+              paths.remove(entry["source"])
+              target = Path("core") / entry["source"]
+              if str(target) != entry["target"] or hashlib.sha256(target.read_bytes()).hexdigest() != entry["sha256"]:
+                  raise SystemExit(f"Upstream file changed: {target}")
+          if paths:
+              raise SystemExit(f"Missing upstream files: {paths}")
+          PY
+      - run: scripts/smoke-executables.sh
+      - name: Check rounding in the optional CLI evaluation harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          case_name=eval::tests::token_estimate_rounds_up_by_character
+          cargo test --locked -p ccos-core --features llm,octasoma --lib "$case_name" -- --exact \
+            | tee "$RUNNER_TEMP/rounding.log"
+          grep -F "test $case_name ... ok" "$RUNNER_TEMP/rounding.log"

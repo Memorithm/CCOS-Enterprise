@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Conservative rough estimate used only for benchmark selection.
 /// This is explicitly not a provider-tokenizer count.
 fn estimate_tokens(text: &str) -> usize {
-    (text.chars().count() + 3) / 4
+    text.chars().count().div_ceil(4)
 }
 
 /// Filler that pads each file to a realistic size (so the token budget actually
@@ -816,6 +816,14 @@ mod tests {
         };
         let mut rng = StdRng::seed_from_u64(1);
         generate(&cfg, &mut rng).pop().unwrap()
+    }
+
+    #[test]
+    fn token_estimate_rounds_up_by_character() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("é"), 1);
+        assert_eq!(estimate_tokens("éabc"), 1);
+        assert_eq!(estimate_tokens("éabcd"), 2);
     }
 
     #[test]

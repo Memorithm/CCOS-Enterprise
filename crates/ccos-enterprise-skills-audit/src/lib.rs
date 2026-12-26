@@ -33,7 +33,7 @@
 //! ## Where the data comes from
 //!
 //! The trial ledger keys trials by a domain-separated hash of `(session_id,
-//! turn)` ([`crate::ccos_enterprise_skills::trial_turn_key`]), so the audit
+//! turn)` ([`ccos_enterprise_skills::trial_turn_key`]), so the audit
 //! can correlate a trial to its exposure turn without ever seeing the raw
 //! session. The skill registry holds ordered tool names and bounded evidence
 //! identifiers; both are Enterprise-local derived state, and both are

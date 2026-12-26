@@ -8,7 +8,6 @@ publish = false
 description = "Durable human approval records and fail-closed gates: unrecorded approval is denial."
 
 [dependencies]
-ccos-enterprise-rbac = { path = "../ccos-enterprise-rbac" }
 ccos-enterprise-tenancy = { path = "../ccos-enterprise-tenancy" }
 serde.workspace = true
 serde_json.workspace = true

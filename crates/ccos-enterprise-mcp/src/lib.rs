@@ -51,6 +51,7 @@
 
 pub mod decision;
 pub mod document_ranking;
+mod document_recall_contract;
 pub use document_ranking::{
     DocumentRanker, DocumentRankingConfigError, DocumentRankingMode, EncodedDocumentMemory,
     ServedDocumentMemory, ServedIndexMut, SharedEncoder, DEFAULT_FUSED_ALPHA, DEFAULT_FUSED_POOL,

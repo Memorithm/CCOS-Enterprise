@@ -141,9 +141,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_backup::BackupManifest;
-use ccos_enterprise_conformance::{actor, request, two_tenant_deployment, Call, Refusal};
+use ccos_enterprise_conformance::{request, two_tenant_deployment, Call, Refusal};
 use ccos_enterprise_governance::claim::is_sha256_hex;
 use ccos_enterprise_governance::vendor::token_sha256;
+use ccos_enterprise_runtime::actor;
 
 // ── Deterministic machinery ──────────────────────────────────────────────
 

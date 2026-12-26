@@ -132,9 +132,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use ccos_enterprise_auth::AuthStrength;
-use ccos_enterprise_conformance::{actor, request, two_tenant_deployment, Call};
+use ccos_enterprise_conformance::{request, two_tenant_deployment, Call};
 use ccos_enterprise_observability::CounterRegistry;
 use ccos_enterprise_qpages::AdvancedQPageVariant;
+use ccos_enterprise_runtime::actor;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Measurement harness

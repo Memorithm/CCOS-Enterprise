@@ -38,11 +38,12 @@
 
 use ccos_enterprise_auth::{AuthStrength, AuthenticatedActor};
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
+    request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
     MAX_IDENTIFIER_BYTES,
 };
 use ccos_enterprise_gateway::GatewayRequest;
 use ccos_enterprise_qpages::AdvancedQPageVariant;
+use ccos_enterprise_runtime::actor;
 
 #[test]
 fn a_governed_call_reaches_core_and_is_billed_once() {

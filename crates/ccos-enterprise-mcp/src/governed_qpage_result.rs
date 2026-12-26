@@ -8,20 +8,11 @@ use ccos_enterprise_tenancy::TenantId;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+use crate::document_recall_contract::GOVERNED_DOCUMENT_RECALL_TOOL;
+pub use crate::document_recall_contract::{
+    governed_cost_bounded_tool_spec, GOVERNED_COST_BOUNDED_RECALL_TOOL,
+};
 use crate::governed_context_tool::{count_json_bytes, ResultJsonLimit};
-use crate::governed_document_recall::GOVERNED_DOCUMENT_RECALL_TOOL;
-
-pub const GOVERNED_COST_BOUNDED_RECALL_TOOL: &str = "memory.document_recall_cost_bounded";
-
-/// The durable tool identity fixes the variant, including during crash
-/// settlement. No client-supplied variant label is accepted.
-pub fn governed_cost_bounded_tool_spec() -> Value {
-    let mut spec = crate::governed_document_recall::governed_document_recall_tool_spec();
-    spec["name"] = json!(GOVERNED_COST_BOUNDED_RECALL_TOOL);
-    spec["description"]=json!("Experimental policy-enabled governed document recall with rank-preserving whole-item postselection within a compact JSON byte ceiling. Not a token count; verified-only trust and tenant loadout are unchanged.");
-    spec["inputSchema"]["required"] = json!(["query", "result_max_json_bytes"]);
-    spec
-}
 
 pub fn pack_governed_cost_bounded_result(
     deployment: &Deployment,

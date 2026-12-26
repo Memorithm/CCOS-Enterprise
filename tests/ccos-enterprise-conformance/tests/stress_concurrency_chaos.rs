@@ -205,13 +205,14 @@ use std::time::{Duration, Instant};
 
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, AuditRecord, Call, Deployment, GovernanceChange,
-    JournalEntry, Outcome, Refusal, TenantState, DEFAULT_AUDIT_CAPACITY, MAX_IDENTIFIER_BYTES,
+    request, two_tenant_deployment, AuditRecord, Call, Deployment, GovernanceChange, JournalEntry,
+    Outcome, Refusal, TenantState, DEFAULT_AUDIT_CAPACITY, MAX_IDENTIFIER_BYTES,
 };
 use ccos_enterprise_observability::CounterRegistry;
 use ccos_enterprise_policy::{PolicyDecision, TokenBudget};
 use ccos_enterprise_qpages::{AdvancedQPageVariant, QPageRegistry};
 use ccos_enterprise_rbac::{Permission, Role, RoleBook};
+use ccos_enterprise_runtime::actor;
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 
 // ─────────────────────────────────────────────────────────────────────────────

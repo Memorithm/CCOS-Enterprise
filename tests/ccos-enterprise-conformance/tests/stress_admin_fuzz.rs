@@ -73,8 +73,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use ccos_enterprise_admin::{is_canonical_action, validate, AdminAction, JUSTIFICATION_REQUIRED};
 use ccos_enterprise_auth::AuthStrength;
-use ccos_enterprise_conformance::{actor, request, two_tenant_deployment, Call, Refusal};
+use ccos_enterprise_conformance::{request, two_tenant_deployment, Call, Refusal};
 use ccos_enterprise_gateway::{classify, Disposition};
+use ccos_enterprise_runtime::actor;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Harness

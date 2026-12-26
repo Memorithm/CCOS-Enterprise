@@ -71,12 +71,12 @@ use std::collections::BTreeSet;
 
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, AuditRecord, Call, Deployment, Outcome, Refusal,
-    TenantState,
+    request, two_tenant_deployment, AuditRecord, Call, Deployment, Outcome, Refusal, TenantState,
 };
 use ccos_enterprise_gateway::{classify, Disposition};
 use ccos_enterprise_policy::{ModelAllowlist, PolicyDecision, TokenBudget};
 use ccos_enterprise_qpages::AdvancedQPageVariant;
+use ccos_enterprise_runtime::actor;
 
 // ── Deterministic generator ──────────────────────────────────────────────
 //

@@ -36,8 +36,9 @@
 //! forensically available until the buffer wraps.
 
 use ccos_enterprise_auth::AuthStrength;
-use ccos_enterprise_conformance::{actor, request, two_tenant_deployment, Call, Outcome, Refusal};
+use ccos_enterprise_conformance::{request, two_tenant_deployment, Call, Outcome, Refusal};
 use ccos_enterprise_gateway::{classify, Disposition, GatewayRequest};
+use ccos_enterprise_runtime::actor;
 
 fn req(tool: &str) -> GatewayRequest {
     request("acme", "hermes", tool, "r-contract")

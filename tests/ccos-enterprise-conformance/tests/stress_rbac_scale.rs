@@ -144,11 +144,12 @@ use std::time::Instant;
 
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, Call, GovernanceChange, JournalEntry, Outcome, Refusal,
+    request, two_tenant_deployment, Call, GovernanceChange, JournalEntry, Outcome, Refusal,
     TenantState,
 };
 use ccos_enterprise_observability::CounterRegistry;
 use ccos_enterprise_rbac::{Permission, Role, RoleBook};
+use ccos_enterprise_runtime::actor;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Measurement harness

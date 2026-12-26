@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use ccos_enterprise_auth::AuthStrength;
 use ccos_enterprise_conformance::{
-    actor, request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
+    request, two_tenant_deployment, Call, Deployment, Outcome, Refusal, TenantState,
 };
+use ccos_enterprise_runtime::actor;
 use ccos_enterprise_tenancy::{TenantId, TenantScope};
 
 fn scope(tenant: &str, key: &str) -> TenantScope<String> {

@@ -20,18 +20,11 @@
 //! ## Core's catalogue is feature-conditional, and so is the governed surface
 //!
 //! Core advertises **16** tools by default and a 17th, `octa_feedback`, only
-//! when built with its `octasoma` (Pro) feature. This workspace depends on
-//! Core with `default-features = false`, so the live list here is 16.
-//!
-//! That asymmetry is a real property of the product and is asserted below
-//! rather than smoothed over: the set of capabilities Enterprise can govern
-//! depends on how Core was compiled, so a deployment's governed surface is a
-//! function of its Core build and not of Enterprise alone. The table
-//! deliberately carries the `octa_feedback` exclusion **even though this build
-//! of Core does not advertise it**, so that a Pro build does not silently gain
-//! an ungoverned capability the moment the feature is switched on. A standing
-//! exclusion for an absent tool is correct; a *governed* entry for an absent
-//! tool is not, and the two are checked separately.
+//! when built with its `octasoma` feature. Workspace feature unification can
+//! enable that feature even though Enterprise requests no Core defaults.
+//! Check the separate recall strategy schema against the feedback tool and
+//! pin the expected build in CI. The Enterprise table must exclude feedback
+//! in both builds and govern exactly the same 16 tools.
 
 use std::collections::BTreeSet;
 
@@ -40,7 +33,7 @@ use ccos_enterprise_mcp::{governed_names, Disposition, CATALOGUE, OCTA_FEEDBACK}
 use serde_json::{json, Value};
 
 /// Ask Core what it advertises, through the same entry point a client uses.
-fn core_tool_names() -> BTreeSet<String> {
+fn core_catalogue() -> (BTreeSet<String>, bool) {
     let mut session = AgentSession::new();
     let request = json!({
         "jsonrpc": "2.0",
@@ -54,16 +47,27 @@ fn core_tool_names() -> BTreeSet<String> {
         .and_then(|r| r.get("tools"))
         .and_then(Value::as_array)
         .expect("tools/list returns a tools array");
-    tools
+    // Core independently gates the recall strategy and the feedback entry.
+    let recall = tools
         .iter()
-        .filter_map(|t| t.get("name").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect()
+        .find(|t| t["name"] == "recall")
+        .expect("recall");
+    let octasoma = recall["inputSchema"]["properties"]["strategy"]["enum"]
+        .as_array()
+        .expect("recall strategy enum")
+        .iter()
+        .any(|s| s == "octa-semantic");
+    let names: BTreeSet<_> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("named Core tool").to_owned())
+        .collect();
+    assert_eq!(names.len(), tools.len(), "duplicate Core tool");
+    (names, octasoma)
 }
 
 #[test]
 fn catalogue_covers_every_core_tool() {
-    let core = core_tool_names();
+    let (core, octasoma) = core_catalogue();
     assert!(
         !core.is_empty(),
         "Core advertised no tools at all — the contract cannot be checked"
@@ -104,12 +108,12 @@ fn catalogue_covers_every_core_tool() {
         .map(|t| t.core)
         .filter(|c| !core.contains(*c))
         .collect();
-    assert_eq!(
-        excluded_and_absent,
-        vec![OCTA_FEEDBACK],
-        "the only exclusion held in advance of Core advertising it is \
-         `octa_feedback`, behind Core's `octasoma` feature"
-    );
+    let expected_absent = if octasoma {
+        vec![]
+    } else {
+        vec![OCTA_FEEDBACK]
+    };
+    assert_eq!(excluded_and_absent, expected_absent);
 }
 
 /// The catalogue's *size* is asserted separately and deliberately: a table that
@@ -117,16 +121,20 @@ fn catalogue_covers_every_core_tool() {
 /// while this one records that the surface changed at all.
 #[test]
 fn the_governed_surface_is_the_size_it_is_documented_to_be() {
-    let core = core_tool_names();
-    // 16 by default; `octa_feedback` is Core's 17th and needs `octasoma`.
-    assert_eq!(core.len(), 16, "Core's catalogue changed size: {core:?}");
-    assert!(
-        !core.contains(OCTA_FEEDBACK),
-        "this build of Core advertises {OCTA_FEEDBACK} — the `octasoma` feature \
-         is on, and the exclusion in CATALOGUE is now load-bearing rather than \
-         precautionary. Tighten this assertion; do not remove the exclusion."
+    let (core, octasoma) = core_catalogue();
+    assert_eq!(core.contains(OCTA_FEEDBACK), octasoma);
+    assert_eq!(
+        core.len(),
+        16 + usize::from(octasoma),
+        "Core tools: {core:?}"
     );
-    assert_eq!(CATALOGUE.len(), 17, "16 governed + 1 excluded in advance");
+    if let Some(expected) = std::env::var_os("CCOS_TEST_CORE_TOOLS") {
+        assert_eq!(
+            core.len().to_string(),
+            expected.to_str().expect("UTF-8 tool count")
+        );
+    }
+    assert_eq!(CATALOGUE.len(), 17, "16 governed + 1 excluded");
     assert_eq!(
         governed_names().len(),
         16,
@@ -145,7 +153,7 @@ fn the_governed_surface_is_the_size_it_is_documented_to_be() {
 /// unknown would turn a governed capability into a 500 at the far end.
 #[test]
 fn every_governed_tool_is_one_core_will_answer() {
-    let core = core_tool_names();
+    let (core, _) = core_catalogue();
     for tool in CATALOGUE {
         if let Disposition::Governed { .. } = tool.disposition {
             assert!(

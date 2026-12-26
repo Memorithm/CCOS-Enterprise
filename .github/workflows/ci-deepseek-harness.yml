@@ -68,6 +68,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build authenticated Enterprise MCP server
         run: cargo build -p ccos-enterprise-mcp --bin ccos-enterprise-mcp-server
+      - name: Pin both Core catalogues and the fixed Enterprise boundary
+        run: |
+          CCOS_TEST_CORE_TOOLS=16 cargo test --locked -p ccos-enterprise-mcp --test core_catalogue_contract
+          CCOS_TEST_CORE_TOOLS=17 cargo test --locked -p ccos-enterprise-mcp --features ccos-core/octasoma --test core_catalogue_contract
       - name: Exercise adapter transport against real Rust server
         env:
           CCOS_REAL_MCP_SERVER: ${{ github.workspace }}/target/debug/ccos-enterprise-mcp-server

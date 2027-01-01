@@ -32,6 +32,12 @@ jobs:
       DEV_SHA: 80a5225e94905956a6446d296ca1093975c4d3b3260f1d6c8f68bc2ab77182d8
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch and verify pinned cooperative GPU guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/Memorithm/scirust/9943fd881861e6e33a62319997536473e0ee6e1b/scripts/thor_gpu_guard.py" -o "$RUNNER_TEMP/thor_gpu_guard.py"
+          echo "9a8464bba8a6104ce2f15ce7e933a6ae7965aee658564af7c2e31402cdd04f96  $RUNNER_TEMP/thor_gpu_guard.py" | sha256sum -c -
       - name: Fetch + verify SQuAD 2.0
         shell: bash
         run: |
@@ -47,12 +53,13 @@ jobs:
         run: cargo build --release --locked -p ccos-dense-encoder --features gpu-cuda --example rag_e2e_arm_runs
       - name: Rank four arms
         shell: bash
+        env:
+          MINILM_DIR: ${{ inputs.minilm_dir }}
         run: |
           set -euo pipefail
-          nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || true
           # /usr/bin/time is absent on Thor: record wall time with date, peak RSS from /proc is not sampled.
           t0=$(date +%s.%N)
-          ./target/release/examples/rag_e2e_arm_runs "$RUNNER_TEMP/export" "${{ inputs.minilm_dir }}" "$RUNNER_TEMP/runs" 2>&1 | tee "$RUNNER_TEMP/runs-log.txt"
+          python3 "$RUNNER_TEMP/thor_gpu_guard.py" --lock /dev/nvidia0 -- bash -c 'nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || true; exec "$@"' bash ./target/release/examples/rag_e2e_arm_runs "$RUNNER_TEMP/export" "$MINILM_DIR" "$RUNNER_TEMP/runs" 2>&1 | tee "$RUNNER_TEMP/runs-log.txt"
           echo "wall_seconds=$(echo "$(date +%s.%N) - $t0" | python3 -c "import sys; print(round(eval(sys.stdin.read()),3))")" | tee -a "$RUNNER_TEMP/runs-log.txt"
           cp "$RUNNER_TEMP/runs-log.txt" "$RUNNER_TEMP/runs/"
       - name: Adapt to ranking JSONL + hash

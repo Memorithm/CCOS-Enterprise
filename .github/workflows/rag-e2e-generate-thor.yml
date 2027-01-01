@@ -133,9 +133,13 @@ jobs:
             in="$RUNNER_TEMP/rankings/$arm.ranking.jsonl"
             if [ "$LIMIT" -gt 0 ]; then head -n "$LIMIT" "$in" > "$O/$arm.input.jsonl"; else cp "$in" "$O/$arm.input.jsonl"; fi
             t0=$(date +%s)
-            python3 "$RUNNER_TEMP/thor_gpu_guard.py" --lock /dev/nvidia0 -- python3 scripts/rag-e2e-generate.py --retrieval "$O/$arm.input.jsonl" --queries "$RUNNER_TEMP/export/queries.jsonl" \
+            # Keep the guard receipt in the job log; only the generator may write JSONL.
+            python3 "$RUNNER_TEMP/thor_gpu_guard.py" --lock /dev/nvidia0 -- \
+              bash -c 'out=$1; err=$2; shift 2; exec "$@" > "$out" 2> "$err"' bash \
+              "$O/$arm.answers.jsonl" "$O/$arm.stderr.txt" \
+              python3 scripts/rag-e2e-generate.py --retrieval "$O/$arm.input.jsonl" --queries "$RUNNER_TEMP/export/queries.jsonl" \
               --corpus "$RUNNER_TEMP/export/corpus.jsonl" --backend rag_e2e_qwen_backend:make_backend \
-              --k 10 --context-tokens 3072 --answer-tokens 256 > "$O/$arm.answers.jsonl" 2> "$O/$arm.stderr.txt"
+              --k 10 --context-tokens 3072 --answer-tokens 256
             echo "arm=$arm rows=$(wc -l < "$O/$arm.answers.jsonl") limit=$LIMIT wall_seconds=$(( $(date +%s) - t0 ))" | tee -a "$O/generate-log.txt"
           done
           { echo "code_sha=$GITHUB_SHA"; echo "rankings_run_id=${{ inputs.rankings_run_id }}"; echo "model=$MODEL@$REV"; echo "weights_sha256=$WEIGHTS_SHA"; echo "prompt_sha256=sha256:$PROMPT_SHA"; echo "limit=$LIMIT"; (cd "$O" && sha256sum *); } | tee "$O/SHA256SUMS.txt"

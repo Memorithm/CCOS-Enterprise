@@ -27,6 +27,7 @@ jobs:
       - run: python3 scripts/test-rag-campaign-readiness.py
       - run: python3 scripts/test-rag-dataset-inventory.py
       - run: python3 scripts/test-rag-e2e-generate.py
+      - run: python3 scripts/test-rag-e2e-gpu-guard.py
       - run: python3 scripts/test-rag-e2e-qwen-backend.py
       - run: python3 scripts/test-rag-e2e-adjudicate.py
       - run: python3 scripts/test-rag-e2e-mistral-judge.py

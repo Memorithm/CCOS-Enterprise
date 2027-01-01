@@ -57,6 +57,12 @@ jobs:
       DEV_SHA: 80a5225e94905956a6446d296ca1093975c4d3b3260f1d6c8f68bc2ab77182d8
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch and verify pinned cooperative GPU guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://raw.githubusercontent.com/Memorithm/scirust/9943fd881861e6e33a62319997536473e0ee6e1b/scripts/thor_gpu_guard.py" -o "$RUNNER_TEMP/thor_gpu_guard.py"
+          echo "9a8464bba8a6104ce2f15ce7e933a6ae7965aee658564af7c2e31402cdd04f96  $RUNNER_TEMP/thor_gpu_guard.py" | sha256sum -c -
       - name: Frozen prompt check
         run: |
           set -euo pipefail
@@ -104,8 +110,8 @@ jobs:
           export PATH="$RUNNER_TEMP/venv/bin:$PATH"
           python3 -m pip install -q torch --index-url "$TORCH_INDEX"
           python3 -m pip install -q "huggingface_hub>=0.24" "transformers>=4.45,<5" accelerate
-          python3 -c "import torch, transformers; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-', 'transformers', transformers.__version__)" | tee "$RUNNER_TEMP/env.txt"
-          python3 -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)" || { echo "::error::CUDA torch unavailable"; exit 1; }
+          python3 "$RUNNER_TEMP/thor_gpu_guard.py" --lock /dev/nvidia0 -- python3 -c "import torch, transformers; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '-', 'transformers', transformers.__version__)" | tee "$RUNNER_TEMP/env.txt"
+          python3 "$RUNNER_TEMP/thor_gpu_guard.py" --lock /dev/nvidia0 -- python3 -c "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 1)" || { echo "::error::CUDA torch unavailable"; exit 1; }
           CACHE_DIR="${INPUT_CACHE_DIR:-$HOME/.cache/huggingface/hub}"
           mkdir -p "$CACHE_DIR"; [ -w "$CACHE_DIR" ] || { echo "::error::cache_dir not writable"; exit 1; }
           [ -n "${HF_TOKEN:-}" ] || unset HF_TOKEN
@@ -127,9 +133,13 @@ jobs:
             in="$RUNNER_TEMP/rankings/$arm.ranking.jsonl"
             if [ "$LIMIT" -gt 0 ]; then head -n "$LIMIT" "$in" > "$O/$arm.input.jsonl"; else cp "$in" "$O/$arm.input.jsonl"; fi
             t0=$(date +%s)
-            python3 scripts/rag-e2e-generate.py --retrieval "$O/$arm.input.jsonl" --queries "$RUNNER_TEMP/export/queries.jsonl" \
+            # Keep the guard receipt in the job log; only the generator may write JSONL.
+            python3 "$RUNNER_TEMP/thor_gpu_guard.py" --lock /dev/nvidia0 -- \
+              bash -c 'out=$1; err=$2; shift 2; exec "$@" > "$out" 2> "$err"' bash \
+              "$O/$arm.answers.jsonl" "$O/$arm.stderr.txt" \
+              python3 scripts/rag-e2e-generate.py --retrieval "$O/$arm.input.jsonl" --queries "$RUNNER_TEMP/export/queries.jsonl" \
               --corpus "$RUNNER_TEMP/export/corpus.jsonl" --backend rag_e2e_qwen_backend:make_backend \
-              --k 10 --context-tokens 3072 --answer-tokens 256 > "$O/$arm.answers.jsonl" 2> "$O/$arm.stderr.txt"
+              --k 10 --context-tokens 3072 --answer-tokens 256
             echo "arm=$arm rows=$(wc -l < "$O/$arm.answers.jsonl") limit=$LIMIT wall_seconds=$(( $(date +%s) - t0 ))" | tee -a "$O/generate-log.txt"
           done
           { echo "code_sha=$GITHUB_SHA"; echo "rankings_run_id=${{ inputs.rankings_run_id }}"; echo "model=$MODEL@$REV"; echo "weights_sha256=$WEIGHTS_SHA"; echo "prompt_sha256=sha256:$PROMPT_SHA"; echo "limit=$LIMIT"; (cd "$O" && sha256sum *); } | tee "$O/SHA256SUMS.txt"
